@@ -39,3 +39,7 @@ Installing: `README.md`. Changelog: `CHANGELOG.md`.
 - Tests never touch the real home or a real agent config: `tests/util.py` clears every agent and T3
   variable and points HOME, CODEX_HOME, GEMINI_HOME and RGRAPH_HOME into the test's folder. Hook
   payloads in tests are shaped like each agent's (see `tests/test_agents.py`).
+- Public repository hygiene: never commit internal planning/scratch notes (keep local notes under
+  `docs/internal/` or local-only excluded folders), real project names, server hostnames, local
+  paths, personal emails, or narrow domain-specific examples into code, skills, docs, changelogs,
+  or commit messages. Keep all skill/rule examples domain-neutral and synthetic.
