@@ -1,0 +1,18 @@
+{"schema":"research-graph/v3","project":"broken"}
+{"id":"q","kind":"Question","text":"A clean root question?","status":"open","at":"2026-11-01","positions":[{"at":"2026-11-01","text":"Clean."}]}
+{"id":"old-kind","kind":"Note","text":"Unknown record kind.","status":"open","at":"2026-11-01","under":"q"}
+{"id":"bad-status","kind":"Claim","text":"Invalid status for a claim.","status":"maybe","at":"2026-11-01","under":"q"}
+{"id":"no-at","kind":"Claim","text":"Missing date.","status":"open","at":"","under":"q"}
+{"id":"no-under","kind":"Claim","text":"Non-question without under.","status":"open","at":"2026-11-01"}
+{"id":"under-claim","kind":"Claim","text":"Points under a claim instead of a question.","status":"open","at":"2026-11-01","under":"no-at"}
+{"id":"dangling","kind":"Claim","text":"Replaces a nonexistent id.","status":"open","at":"2026-11-01","under":"q","replaces":[{"id":"nowhere","why":"gone"}]}
+{"id":"replaces-non-claim","kind":"Claim","text":"Replaces a question instead of a claim.","status":"open","at":"2026-11-01","under":"q","replaces":[{"id":"q","why":"wrong kind"}]}
+{"id":"bad-outcome","kind":"Work","text":"Work with a bad outcome date.","status":"running","at":"2026-11-01","under":"q","outcomes":[{"at":"someday","text":"It got better."}]}
+{"id":"bears-work","kind":"Work","text":"Outcome bears on a work instead of a claim.","status":"done","at":"2026-11-01","under":"q","outcomes":[{"at":"2026-11-02","text":"Result.","bears":[{"dir":"supports","claim":"bad-outcome"}]}]}
+{"id":"done-no-outcome","kind":"Work","text":"Marked done without any outcome.","status":"done","at":"2026-11-01","under":"q"}
+{"id":"made-no-why","kind":"Decision","text":"Marked made without why.","status":"made","at":"2026-11-01","under":"q"}
+{"id":"dangling-on","kind":"Decision","text":"Decision pointing at a missing record.","status":"pending","at":"2026-11-01","under":"q","on":["missing-rec"]}
+{"id":"dangling-uses","kind":"Work","text":"Work depending on a missing record.","status":"planned","at":"2026-11-01","under":"q","uses":["missing-dep"]}
+{"id":"dup","kind":"Claim","text":"First copy.","status":"open","at":"2026-11-01","under":"q"}
+{"id":"dup","kind":"Claim","text":"Second copy.","status":"open","at":"2026-11-02","under":"q"}
+{not valid json

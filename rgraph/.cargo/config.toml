@@ -1,0 +1,3 @@
+# The Linux binary is static (musl), cross-linked on the Mac with the linker rustup ships.
+[target.x86_64-unknown-linux-musl]
+linker = "rust-lld"

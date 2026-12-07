@@ -1,0 +1,22 @@
+#!/bin/sh
+# Build the binaries the plugin ships, from rgraph/, and record what they were built from:
+#   plugin/bin/darwin-arm64/rgraph   the Mac (Apple silicon)
+#   plugin/bin/linux-x86_64/rgraph   the servers: static musl, cross-linked here with rust-lld
+#   plugin/bin/FINGERPRINT           scripts/fingerprint of the sources and both binaries
+# Needs rustup targets aarch64-apple-darwin and x86_64-unknown-linux-musl.
+set -eu
+root=$(cd "$(dirname "$0")/.." && pwd)
+# panic locations name source files; keep the builder's home and checkout out of the binaries
+CARGO_ENCODED_RUSTFLAGS=$(printf '%s\037%s' "--remap-path-prefix=$HOME=~" "--remap-path-prefix=$root=.")
+export CARGO_ENCODED_RUSTFLAGS
+cd "$root/rgraph" # cargo reads .cargo/config.toml from here
+for target in aarch64-apple-darwin x86_64-unknown-linux-musl; do
+  cargo build --release --locked -j 2 --target "$target"
+done
+mkdir -p "$root/plugin/bin/darwin-arm64" "$root/plugin/bin/linux-x86_64"
+# a new file, not new bytes in the old one: macOS kills a binary rewritten in place after it ran
+rm -f "$root/plugin/bin/darwin-arm64/rgraph" "$root/plugin/bin/linux-x86_64/rgraph"
+cp target/aarch64-apple-darwin/release/rgraph "$root/plugin/bin/darwin-arm64/rgraph"
+cp target/x86_64-unknown-linux-musl/release/rgraph "$root/plugin/bin/linux-x86_64/rgraph"
+"$root/scripts/fingerprint" > "$root/plugin/bin/FINGERPRINT"
+cat "$root/plugin/bin/FINGERPRINT"

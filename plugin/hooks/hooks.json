@@ -1,0 +1,20 @@
+{
+  "description": "Research mode for Claude Code and Codex: silent unless this conversation switched it on with /research:research-start ($research:research-start in Codex).",
+  "hooks": {
+    "SessionStart": [
+      {
+        "hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/rgraph\" hook session-start", "timeout": 15}]
+      }
+    ],
+    "UserPromptSubmit": [
+      {
+        "hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/rgraph\" hook prompt", "timeout": 10}]
+      }
+    ],
+    "SessionEnd": [
+      {
+        "hooks": [{"type": "command", "command": "\"${CLAUDE_PLUGIN_ROOT}/bin/rgraph\" hook session-end", "timeout": 3}]
+      }
+    ]
+  }
+}

@@ -1,0 +1,10 @@
+{
+  "research": {
+    "SessionStart": [
+      {"type": "command", "command": "./bin/rgraph hook session-start --agent antigravity", "timeout": 15}
+    ],
+    "PreInvocation": [
+      {"type": "command", "command": "./bin/rgraph hook prompt --agent antigravity", "timeout": 10}
+    ]
+  }
+}

@@ -1,0 +1,201 @@
+"""Research mode in Claude Code, Codex and Antigravity, and in a T3 Code thread that changes agent.
+
+Hook payloads are shaped like each agent's: Claude Code's and Codex's snake_case input (Codex adds
+`turn_id` to turn events, `model` and `permission_mode` to SessionStart, keeps `rollout-` transcripts
+and sets PLUGIN_ROOT for plugin hooks), Antigravity's camelCase input with `--agent antigravity`."""
+
+import json
+import math
+import unittest
+from pathlib import Path
+
+from test_text import big_graph
+from util import ROOT, ProjectCase, file_name, key, short
+
+C = "c1a0de00-0000-4000-8000-000000000001"  # Claude Code session
+X = "019ec558-fae9-7140-b737-a4bbb3f8e46f"  # Codex thread
+G = "5bf10faf-f42c-4865-93d5-bdd71393514a"  # Antigravity conversation
+T = "thread_7.b"  # T3 Code thread
+
+CODEX_ENV = {"PLUGIN_ROOT": str(ROOT), "CLAUDE_PLUGIN_ROOT": str(ROOT)}
+
+
+class AgentCase(ProjectCase):
+    def claude(self, sid: str, event: str, **extra) -> dict:
+        return {"session_id": sid, "transcript_path": str(self.user_home / ".claude" / "projects" / "-p" / f"{sid}.jsonl"),
+                "cwd": str(self.project), "permission_mode": "default", "hook_event_name": event, **extra}
+
+    def rollout(self, sid: str) -> str:
+        return str(self.user_home / ".codex" / "sessions" / "2026" / "11" / "27" / f"rollout-2026-11-27T05-00-00-{sid}.jsonl")
+
+    def codex(self, sid: str, event: str, **extra) -> dict:
+        base = {"session_id": sid, "transcript_path": self.rollout(sid), "cwd": str(self.project), "hook_event_name": event}
+        if event == "SessionEnd":
+            return {**base, "reason": "other", **extra}
+        base.update(model="codex-test", permission_mode="default")
+        if event != "SessionStart":
+            base.update(turn_id="019ec558-7aed-7b63-9f90-d2d4ab000001")
+        return {**base, **extra}
+
+    def agy(self, cid: str, event: str, **extra) -> dict:
+        app = self.user_home / ".gemini" / "antigravity-acp"
+        return {"conversationId": cid, "workspacePaths": [str(self.project)],
+                "transcriptPath": str(app / "brain" / cid / ".system_generated" / "logs" / "transcript.jsonl"),
+                "artifactDirectoryPath": str(app / "brain" / cid), "modelName": "auto", "lastUserInput": "",
+                "hookEventName": event, "cwd": str(self.project), **extra}
+
+    def context(self, r) -> str:
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return json.loads(r.stdout)["hookSpecificOutput"]["additionalContext"]
+
+    def injected(self, r) -> str:
+        """What Antigravity injects; empty when the hook printed `{}`."""
+        self.assertEqual(r.returncode, 0, r.stderr)
+        out = json.loads(r.stdout)
+        return "\n".join(s["systemMessage"]["systemMessage"] for s in out.get("injectSteps", []))
+
+    def logs(self) -> list[str]:
+        return sorted(p.name for p in (Path(self.graph).parent / ".graph" / "sessions").iterdir())
+
+
+class ThreadTest(AgentCase):
+    def test_claude_then_codex_then_antigravity_is_one_conversation(self):
+        self.on("data-q", session=C, thread=T)
+        k = key(thread=T)
+        self.assertEqual(self.log(k)[0]["agent"], "claude")
+
+        # Claude leaves the thread first
+        self.hook("session-end", self.claude(C, "SessionEnd", reason="other"), thread=T)
+        self.assertEqual(self.mode(k), "ended")
+
+        # Codex takes it over: its first session start gets the mode
+        text = self.context(self.hook("session-start", self.codex(X, "SessionStart", source="startup"), thread=T, env=CODEX_ENV))
+        self.assertIn("연구 모드가 켜졌습니다 (질문 `data-q`)", text)
+        self.assertIn("## 질문 `data-q`", text)
+        joined = self.log(k)[-1]
+        self.assertEqual((joined["e"], joined["agent"], joined["native"]), ("joined", "codex", X))
+
+        # Codex updates the graph via CLI
+        r = self.rgraph("set", "try-gbm", "--need", "Picks the model family, again.", session=X, agent="codex", thread=T)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.log(k)[-1], {**self.log(k)[-1], "e": "write", "ids": ["try-gbm"]})
+
+        # Antigravity takes it over
+        text = self.injected(self.hook("session-start", self.agy(G, "SessionStart"), agent="antigravity", thread=T))
+        self.assertIn("연구 모드가 켜졌습니다 (질문 `data-q`)", text)
+        self.assertEqual((self.log(k)[-1]["agent"], self.log(k)[-1]["native"]), ("antigravity", G))
+        first = self.hook("prompt", self.agy(G, "PreInvocation", lastUserInput="결과를 적어 줘", invocationNum=1), agent="antigravity")
+        self.assertEqual(json.loads(first.stdout), {})
+
+        # Antigravity appends an outcome via CLI
+        r = self.rgraph("outcome", "fetch-more-stations", "북부 42개 관측소 확보 완료.", "--done",
+                        session=G, agent="antigravity", thread=T)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertEqual(self.log(k)[-1]["ids"], ["fetch-more-stations"])
+
+        # One conversation throughout, on one log and reflected in `rgraph where --json`
+        self.assertEqual(self.logs(), [f"{file_name(k)}.jsonl"])
+        self.assertEqual([(e["e"], e["agent"]) for e in self.log(k) if e["e"] in ("on", "joined")],
+                         [("on", "claude"), ("joined", "codex"), ("joined", "antigravity")])
+        where = json.loads(self.rgraph("where", "--json", session=G, agent="antigravity", thread=T).stdout)
+        self.assertEqual((where["session"]["mode"], where["session"]["agent"], where["session"]["short"]),
+                         ("on", "antigravity", short(k)))
+
+    def test_the_old_agents_late_end_leaves_the_thread_on(self):
+        k = self.turn_on(C, "data-q", thread=T)
+        self.context(self.hook("session-start", self.codex(X, "SessionStart", source="startup"), thread=T, env=CODEX_ENV))
+        self.hook("session-end", self.claude(C, "SessionEnd", reason="other"), thread=T)
+        self.assertEqual(self.mode(k), "on")
+        self.assertIn("질문 지도", self.context(self.hook("session-start", self.codex(X, "SessionStart", source="compact"), env=CODEX_ENV)))
+        self.hook("session-end", self.codex(X, "SessionEnd"), env=CODEX_ENV)
+        self.assertEqual(self.mode(k), "ended")
+
+    def test_a_command_is_where_a_new_agent_joins_when_its_hooks_did_not(self):
+        k = self.turn_on(C, "data-q", thread=T)
+        r = self.rgraph("scope", "data-q", session=X, agent="codex", thread=T)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertTrue(r.stdout.startswith("연구 모드가 켜졌습니다 (질문 `data-q`)"), r.stdout[:80])
+        self.assertIn("## 질문 `data-q`", r.stdout)
+        self.assertEqual([e["e"] for e in self.log(k)][-2:], ["joined", "read"])
+        self.assertEqual(self.log(k)[-2]["agent"], "codex")
+        r = self.hook("prompt", self.codex(X, "UserPromptSubmit", prompt="계속"), env=CODEX_ENV)
+        self.assertEqual((r.returncode, r.stdout), (0, ""))
+        self.assertEqual([e["e"] for e in self.log(k)][-1], "seen")
+        r = self.rgraph("outline", session=X, agent="codex", thread=T)
+        self.assertFalse(r.stdout.startswith("연구 모드"))
+
+    def test_a_session_gets_the_mode_once_however_often_it_takes_over(self):
+        k = self.turn_on(C, "data-q", thread=T)
+        prompt = lambda sid: self.hook("prompt", self.codex(sid, "UserPromptSubmit", prompt="계속"), thread=T, env=CODEX_ENV)
+        got = [bool(prompt(sid).stdout) for sid in (X, "019ec558-0000-7000-8000-000000000002", X, "019ec558-0000-7000-8000-000000000002")]
+        self.assertEqual(got, [True, True, False, False])
+        self.assertEqual([e["e"] for e in self.log(k)].count("joined"), 4)
+
+    def test_antigravity_hears_another_conversations_write_once_per_input(self):
+        k = self.turn_on(G, "data-q", agent="antigravity", thread=T)
+        other = self.turn_on("c-other", "data-q")
+        call = lambda text, n: self.hook("prompt", self.agy(G, "PreInvocation", lastUserInput=text, invocationNum=n), agent="antigravity")
+        self.assertEqual(json.loads(call("첫 질문", 1).stdout), {})
+        self.log_append(other, "write", ids=["fetch-more-stations"])
+        self.assertEqual(json.loads(call("첫 질문", 2).stdout), {})
+        self.assertIn(f"다른 대화 {short(other)}가 `fetch-more-stations`", self.injected(call("다음 질문", 1)))
+        self.assertEqual(json.loads(call("다음 질문", 2).stdout), {})
+        self.assertEqual([e["input"] is not None for e in self.log(k) if e["e"] == "seen"], [True, True])
+
+    def test_a_t3_thread_switched_on_by_codex(self):
+        self.on(session=X, agent="codex", thread=T)
+        k = key(thread=T)
+        self.assertEqual(self.pointer(X), [self.graph, k])
+        self.assertEqual((self.home / "threads" / file_name(k)).read_text().splitlines(), [self.graph, k])
+
+    def test_antigravity_24h_rules_refresh_fires_once_and_resets(self):
+        k = self.turn_on(G, "data-q", agent="antigravity", thread=T, minutes_ago=25 * 60)
+        r1 = self.hook("prompt", self.agy(G, "PreInvocation", lastUserInput="오랜만이야", invocationNum=1), agent="antigravity", thread=T)
+        txt = self.injected(r1)
+        self.assertIn("연구 모드 주기 갱신", txt)
+        self.assertIn("연구 모드가 켜졌습니다 (질문 `data-q`)", txt)
+        self.assertEqual(self.log(k)[-1]["e"], "nudge")
+        self.assertTrue(self.log(k)[-1]["rules"])
+        # Same input and next fresh input do NOT re-send rules immediately
+        r2 = self.hook("prompt", self.agy(G, "PreInvocation", lastUserInput="오랜만이야", invocationNum=2), agent="antigravity", thread=T)
+        self.assertEqual(json.loads(r2.stdout), {})
+        r3 = self.hook("prompt", self.agy(G, "PreInvocation", lastUserInput="다음 턴", invocationNum=1), agent="antigravity", thread=T)
+        self.assertEqual(json.loads(r3.stdout), {})
+
+
+class ShapeTest(AgentCase):
+    def test_codex_is_told_from_claude_by_its_input(self):
+        cases = [(self.claude("s-claude", "SessionStart", source="compact"), {}, "claude"),
+                 (self.codex("s-rollout", "SessionStart", source="compact"), {}, "codex"),
+                 (self.codex("s-env", "SessionStart", source="compact", transcript_path=None), CODEX_ENV, "codex"),
+                 (self.codex("s-turn", "UserPromptSubmit", prompt="x", transcript_path=None), {}, "codex")]
+        for payload, env, agent in cases:
+            k = self.turn_on(f"other-{agent}", "data-q", thread=f"t-{payload['session_id']}")
+            event = "session-start" if payload["hook_event_name"] == "SessionStart" else "prompt"
+            self.hook(event, payload, thread=f"t-{payload['session_id']}", env=env)
+            joined = self.log(k)[-2 if event == "prompt" else -1]
+            self.assertEqual((joined["e"], joined["agent"]), ("joined", agent), payload["session_id"])
+
+    def test_antigravity_hooks_print_an_empty_object_when_the_mode_is_off(self):
+        for event, name in (("session-start", "SessionStart"), ("prompt", "PreInvocation")):
+            r = self.hook(event, self.agy(G, name), agent="antigravity")
+            self.assertEqual((r.returncode, json.loads(r.stdout), r.stderr), (0, {}, ""), event)
+
+
+class CodexBudgetTest(AgentCase):
+    def setUp(self) -> None:
+        super().setUp()
+        Path(self.graph).write_text(big_graph(), encoding="utf-8")
+
+    def test_reinjection_stays_under_codex_hook_output_cap(self):
+        full = self.rgraph("scope", "q0", "--full").stdout
+        self.assertGreater(len(full.encode()), 4 * 2500)
+        k = self.turn_on(X, "q0", agent="codex")
+        self.log_append(k, "read", ids=["q0", "q1", "q2", "q3"])
+        text = self.context(self.hook("session-start", self.codex(X, "SessionStart", source="compact"), env=CODEX_ENV))
+        self.assertIn("## 질문 `q0`", text)
+        self.assertLessEqual(math.ceil(len(text.encode()) / 4), 2500)
+
+
+if __name__ == "__main__":
+    unittest.main()

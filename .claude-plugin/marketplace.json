@@ -1,0 +1,15 @@
+{
+  "name": "rgraph",
+  "description": "The research plugin, served straight from this repository.",
+  "owner": {
+    "name": "CreamNuts"
+  },
+  "plugins": [
+    {
+      "name": "research",
+      "description": "Research mode for a conversation: /research:research-start, research/graph.jsonl CLI + hooks, /research:research-where visual compass, and /research:research-explain 4-act visual explainer.",
+      "category": "productivity",
+      "source": "./plugin"
+    }
+  ]
+}

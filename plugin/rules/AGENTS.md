@@ -1,0 +1,8 @@
+# research plugin
+
+T3 Code's skill picker inserts `$research-start`, `$research-where`, `$research-explain`, `$research-import`, `$research:research-start`, `$research:research-where`, `$research:research-explain` or `$research:research-import`, which
+Antigravity passes on as plain text. When the user's message is one of these or starts with one,
+read `${GEMINI_HOME:-$HOME/.gemini}/config/plugins/research/skills/<name>/SKILL.md` with your shell,
+`<name>` being `research-start`, `research-where`, `research-explain` or `research-import`, and follow it with the rest of the message as its argument.
+Research mode is switched on only by `research-start` (`/research-start`), never because the
+user talks about research.

@@ -1,0 +1,21 @@
+[package]
+name = "rgraph"
+version = "0.0.1"
+edition = "2021"
+publish = false
+license = "MIT OR Apache-2.0"
+repository = "https://github.com/CreamNuts/research-outliner"
+homepage = "https://github.com/CreamNuts/research-outliner"
+description = "The research plugin's CLI: reads and writes graph.jsonl v3, runs hooks, and extracts session focus."
+
+[dependencies]
+indexmap = { version = "2", features = ["serde"] }
+libc = "0.2"
+regex = "1"
+serde_json = { version = "1", features = ["preserve_order"] }
+
+[profile.release]
+opt-level = "s"
+lto = true
+codegen-units = 1
+strip = true

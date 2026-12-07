@@ -1,0 +1,14 @@
+#!/bin/sh
+# The fingerprint plugin/bin/FINGERPRINT holds: a hash of the Rust sources (everything in rgraph/
+# but target/), then a hash of each committed binary. scripts/build writes it; a test compares.
+set -eu
+root=$(cd "$(dirname "$0")/.." && pwd)
+if command -v shasum >/dev/null 2>&1; then sha() { shasum -a 256 "$@"; }; else sha() { sha256sum "$@"; }; fi
+cd "$root/rgraph"
+sources=$(find . -path ./target -prune -o -type f ! -name .DS_Store -print | LC_ALL=C sort \
+  | while read -r f; do sha "$f"; done | sha | cut -d' ' -f1)
+echo "sources $sources"
+cd "$root/plugin/bin"
+for b in darwin-arm64/rgraph linux-x86_64/rgraph; do
+  if [ -f "$b" ]; then echo "$b $(sha "$b" | cut -d' ' -f1)"; else echo "$b missing"; fi
+done
