@@ -67,7 +67,119 @@ class OnOffTest(ProjectCase):
     def test_unknown_question_still_turns_the_mode_on(self):
         out = self.on("no-such-question", session=SID)
         self.assertIn("질문 `no-such-question`를 그래프에서 찾지 못했습니다", out)
+        self.assertIn("## 현재 프로젝트 핵심 현황", out)
         self.assertIsNone(self.log(key(SID))[0]["question"])
+
+    def test_on_without_args_prints_frontier_brief_refs_refuted_and_peers(self):
+        self.rgraph("add", "claim", "sat-is-enough", "--title", "위성 단독 충분",
+                    "--text", "위성 자료만으로도 겨울철 1.5도 오차를 달성한다.",
+                    "--under", "data-q", "--status", "refuted")
+        peer = "dddddddd-0000-4000-8000-000000000004"
+        self.turn_on(peer, "data-q")
+
+        out = self.on(session=SID)
+        self.assertIn("## 현재 프로젝트 핵심 현황 (open 분기 기준)", out)
+        self.assertIn("활성 최전선: `data-q`", out)
+        self.assertIn("### 함께 켜진 다른 대화", out)
+        self.assertIn(short(key(peer)), out)
+        self.assertIn("`buy-satellite-license`", out)
+        self.assertIn("`fetch-more-stations`", out)
+        self.assertIn("`compare-sources`", out)
+        self.assertIn("`use-stations`", out)
+        self.assertIn("### 핵심 참조 파일 (ref)", out)
+        self.assertIn("`logs/compare.md`", out)
+        self.assertIn("기각된 주장 (재시도 주의)", out)
+        self.assertIn("`sat-is-enough`", out)
+        self.assertNotIn("`try-gbm`", out)
+
+    def test_on_smart_matching_boundaries_no_rules_flags_and_reorient(self):
+        self.rgraph("set", "data-q", "--title", "관측 소스 선정")
+        self.rgraph("set", "model-q", "--title", "모델 구조 선정")
+        self.rgraph("add", "question", "calib-q", "--title", "신뢰도 보정",
+                    "--text", "겨울철 신뢰도를 어떻게 보정하는가?", "--under", "root-q")
+        self.rgraph("add", "question", "ood", "--title", "분포 외 오차",
+                    "--text", "분포 외 조건에서 오차가 커지는가?", "--under", "root-q")
+        self.rgraph("add", "question", "eval", "--title", "평가",
+                    "--text", "평가 지표가 일관적인가?", "--under", "root-q")
+        peer = "eeeeeeee-0000-4000-8000-000000000005"
+        self.turn_on(peer, "data-q")
+
+        # 1. Exact ID match locks focus and flags overlapping peer
+        s1 = "aaaaaaaa-1111-4000-8000-000000000001"
+        out1 = self.on("data-q", session=s1)
+        self.assertIn("연구 모드가 켜졌습니다 (질문 `data-q`)", out1)
+        self.assertIn("## 질문 관측 소스 선정 (`data-q`)", out1)
+        self.assertIn("[겹침]", out1)
+        self.assertEqual(self.log(key(s1))[0]["question"], "data-q")
+
+        # 2. Exact full title match locks focus cleanly
+        s2 = "aaaaaaaa-1111-4000-8000-000000000002"
+        out2 = self.on("신뢰도", "보정", session=s2)
+        self.assertIn("연구 모드가 켜졌습니다 (질문 `calib-q`)", out2)
+        self.assertIn("## 질문 신뢰도 보정 (`calib-q`)", out2)
+        self.assertEqual(self.log(key(s2))[0]["question"], "calib-q")
+
+        # 3. `--no-rules` switches persistent focus and prints only scope (no repeated rules/outline)
+        out_sw = self.on("--no-rules", "calib-q", session=s1)
+        self.assertNotIn("연구 모드가 켜졌습니다", out_sw)
+        self.assertNotIn("질문 지도", out_sw)
+        self.assertIn("## 질문 신뢰도 보정 (`calib-q`)", out_sw)
+        self.assertEqual(self.log(key(s1))[-2]["question"], "calib-q")
+
+        # 4. Adversarial false-positive prose MUST NOT lock onto unrelated IDs/titles
+        for idx, prose in enumerate([
+            ("please", "review", "the", "data-quality", "thresholds"),
+            ("let's", "build", "a", "good", "baseline", "today"),
+            ("retrieval", "개선"),
+            ("증강", "결과", "재평가하자"),
+            ("q",),
+        ], 10):
+            sid = f"aaaaaaaa-1111-4000-8000-0000000000{idx}"
+            out = self.on(*prose, session=sid)
+            self.assertIn("찾지 못했습니다", out, prose)
+            self.assertIsNone(self.log(key(sid))[0]["question"], prose)
+
+        # 5. Negated/multi-token prose (`ood 말고 calib-q 보자`) suggests candidates without locking onto `ood`
+        s_neg = "aaaaaaaa-1111-4000-8000-000000000020"
+        out_neg = self.on("ood", "말고", "calib-q", "보자", session=s_neg)
+        self.assertIn("질문 후보:", out_neg)
+        self.assertIn("`ood`", out_neg)
+        self.assertIn("`calib-q`", out_neg)
+        self.assertIsNone(self.log(key(s_neg))[0]["question"])
+
+        # 6. `--` safely allows leading-dash prose (e.g. `-5도 오차` or `-h`) without CLI parse errors
+        s_dash = "aaaaaaaa-1111-4000-8000-000000000021"
+        r_dash = self.rgraph("on", "--", "-5도", "오차", "분석", session=s_dash)
+        self.assertEqual(r_dash.returncode, 0, r_dash.stderr)
+        self.assertIn("연구 모드가 켜졌습니다", r_dash.stdout)
+        self.assertEqual(self.mode(key(s_dash)), "on")
+
+        # 7. Re-running bare `rgraph on` restores prior focus with consistent header & log
+        out_re = self.on(session=s1)
+        self.assertIn("연구 모드가 켜졌습니다 (질문 `calib-q`)", out_re)
+        self.assertIn("이전 초점 질문 신뢰도 보정 (`calib-q`)의 범위를 이어서 불러왔습니다", out_re)
+        self.assertIn("## 질문 신뢰도 보정 (`calib-q`)", out_re)
+        self.assertEqual(self.log(key(s1))[-2]["question"], "calib-q")
+
+    def test_brief_is_pure_readonly_with_zero_session_side_effects(self):
+        # No session env at all: works cleanly and creates NO .graph/ directory
+        r = self.rgraph("brief")
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("질문 지도", r.stdout)
+        self.assertIn("활성 최전선: `data-q`", r.stdout)
+        self.assertIn("`logs/compare.md`", r.stdout)
+        self.assertIn("`fetch-more-stations`", r.stdout)
+        self.assertFalse((Path(self.graph).parent / ".graph").exists())
+
+        # Targeted brief works by ID or title and never swallows T3 agent handover
+        self.rgraph("set", "data-q", "--title", "관측 소스 선정")
+        thread = "thread_brief_readonly"
+        k = self.turn_on(SID, "data-q", agent="claude", thread=thread)
+        before_len = len(self.log(k))
+        r2 = self.rgraph("brief", "관측 소스", session="codex-brief", agent="codex", thread=thread)
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertIn("## 질문 관측 소스 선정 (`data-q`)", r2.stdout)
+        self.assertEqual(len(self.log(k)), before_len)
 
     def test_off(self):
         self.on(session=SID)

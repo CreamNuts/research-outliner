@@ -183,11 +183,17 @@ class PromptTest(HookCase):
         self.assertIn("약 6시간 경과", txt_b)
         self.assertEqual(self.log(kb)[-1]["e"], "nudge")
 
-        # Newcomer takeover turn skips pulse AND caps combined mode_context + changes to <= 9000 B
+        # Newcomer takeover turn skips pulse AND caps combined mode_context + long-ID changes strictly <= 9000 B
         thread = "thread_budget_check"
         kt = self.turn_on("old-claude", "data-q", thread=thread, minutes_ago=500)
+        long_ids = []
         for i in range(6):
-            self.log_append(kb, "write", ids=["fetch-more-stations"])
+            lid = f"very-long-record-identifier-number-{i}-" + ("x" * 70)
+            long_ids.append(lid)
+            self.rgraph("add", "claim", lid, "--title", f"긴 아이디 주장 {i}",
+                        "--text", f"아주 긴 한글 설명 문장이 들어 있는 동료 변경 기록 {i}번입니다. " * 2,
+                        "--under", "data-q", session=B)
+        self.log_append(kb, "write", ids=long_ids)
         rt = self.hook("prompt", self.payload("new-claude", "UserPromptSubmit", prompt="takeover"), thread=thread)
         txt_t = self.context(rt)
         self.assertIn("연구 모드가 켜졌습니다", txt_t)

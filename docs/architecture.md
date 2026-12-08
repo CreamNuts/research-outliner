@@ -71,7 +71,7 @@ Each `.graph/sessions/<key>.jsonl` is an append-only stream of timestamped event
 | `read` | `rgraph scope` / `show` / `on <q>` | Tracks read-only browsed record IDs (kept separate from active focus) |
 | `write` | Any `rgraph` mutation | Records written IDs and post-write 12-hex SHA-1 `graph.jsonl` fingerprint |
 | `seen` | `prompt` hook | Marks the timestamp & graph fingerprint last shown to this session (`input` hash deduplicates Antigravity tool loops) |
-| `nudge` | Write-gap pulse or 24h rules refresh | Tracks reminder backoff separately from `seen` so nudges never advance `since()` or mask peer changes |
+| `nudge` | Write-gap pulse or 8h mode refresh | Tracks reminder backoff separately from `seen` so nudges never advance `since()` or mask peer changes |
 
 ### What each hook actually does when mode is ON
 
@@ -96,7 +96,7 @@ sequenceDiagram
     Host->>Hook: stdin JSON (prompt / lastUserInput)
     Hook->>Log: Deduplicate Antigravity tool-loop calls via sha1(lastUserInput)
     Hook->>Graph: Compute changes (peer writes + external SHA-1 drift)
-    Hook->>Log: Check write-gap pulse (5/10/20 turns or 6/12/24 h) and AGY 24h refresh
+    Hook->>Log: Check write-gap pulse (5/10/20 turns or 6/12/24 h) and AGY 8h refresh
     Hook->>Log: Append seen (and nudge if fired)
     Hook-->>Host: Inject newcomer context / pulse / peer changes (max 9,000 B)
 
@@ -124,7 +124,8 @@ Long exploratory sessions can drift for dozens of turns without recording outcom
 
 - **Exponential backoff:** Fires after `5 → 10 → 20` turns (`PULSE_BASE_TURNS << nudges.min(2)`) or `6 → 12 → 24` hours (`PULSE_BASE_HOURS * 2^shift`) since the last write or nudge, and resets immediately on any `write`.
 - **Status-only payload:** Includes the primary focus label and counts of `running` works with no outcomes or `open` touched questions with missing/stale positions — a light reminder, never an aggressive forced write.
-- **Antigravity 24-hour rules refresh:** Because Antigravity has no `SessionStart(compact)` hook, `maybe_pulse` refreshes the full rules block if `>= 24` hours have elapsed since the last `on`, `joined`, or rules-bearing `nudge`.
+- **Antigravity 8-hour compact-rules + focus refresh:** Because Antigravity has no `SessionStart(compact)` hook, `maybe_pulse` refreshes compact rules + outline + active focus scope (or open-branch brief if unfocused, strictly within `HOOK_BUDGET`) once `>= 8` hours have elapsed since the last `on`, `joined`, or rules-bearing `nudge`.
+- **Antigravity autonomous wakeup handling:** During long autonomous experiment loops (background tasks or subagent completions), Antigravity invokes `PreInvocation` repeatedly with an unchanged `lastUserInput`. `hooks::prompt` deduplicates rapid intra-turn tool calls while re-enabling hook evaluation whenever `>= 20` minutes have elapsed since the last `seen`, or a fresh turn (`invocationNum == 1`) arrives `>= 1` minute after the previous `seen`.
 
 ## 4. Unified Session Focus (`where_cmd::session_focus`)
 
@@ -146,9 +147,10 @@ Long-running research projects accumulate hundreds of records. Every view render
 | Surface | Constant | Budget | Overflow Strategy |
 |---|---|---|---|
 | `rgraph outline` | `OUTLINE_BUDGET` | `4,096 B` | Two-pass shallow-before-deep BFS: Pass 1 inserts `open` questions level by level (pulling missing ancestors atomically, stopping deeper leaves once a depth overflows so siblings aren't crowded out); Pass 2 fills remaining bytes with non-open questions |
-| `rgraph on <q>` initial scope | `ON_SCOPE_BUDGET` | `6,144 B` | Same branch renderer as `scope`, sized to fit alongside rules + outline |
-| `rgraph scope <q>` | `SCOPE_BUDGET` | `10,240 B` | Prioritizes live/active records; `--full` removes the cap on demand |
-| Lifecycle hook injection | `HOOK_BUDGET` | `9,000 B` | Fits inside both Claude Code's 10,000-char inline cap and Codex's 2,500-token / 10,000-byte cap; reserves room for `changes` first, then trims `mode_context` (floor `1,200 B`) |
+| `rgraph on` open-branch brief | `ON_BRIEF_BUDGET` | `4,096 B` | Shown when starting without a target question (or on a non-exact query): Active Frontier spotlight (ranked by newest direct activity, then fresh `running` tie-break), active peer sessions (overlaps first), pending decisions, running/planned works, recent outcomes & decisions, key `ref` files, refuted claims, and frontier claims |
+| `rgraph on <q>` / `rgraph brief [q]` | `ON_SCOPE_BUDGET` | `6,144 B` | Same balanced branch renderer as `scope` (`on --no-rules <q>` switches persistent focus and prints only scope + peers without repeating rules/outline; `brief` is pure read-only with zero session side effects) |
+| `rgraph scope <q>` | `SCOPE_BUDGET` | `10,240 B` | Balanced section caps (`running` ≤ 6 sorted by latest activity, `claims` ≤ 8, `decisions` guaranteed `keep = 2`, `refuted` dead-ends ≤ 5, newest `ref` paths ≤ 5 with omitted counts, open-subtree `running`/`pending` rollup on parent questions) and 3-pass shrink in `fit()` so rows never split mid-sentence; `--full` removes all caps (including all distinct `ref` paths) |
+| Lifecycle hook injection | `HOOK_BUDGET` | `9,000 B` | Uses compact rules (`rules_compact.md`, single `CLI=` binding, ~1.8 KB expanded) so ~7 KB remains for real context; caps `changes` at `2,400 B` and enforces a strict final `<= 9,000 B` clamp; weights primary active focus `scope` and skips secondary scopes `< 1,200 B` to avoid truncated stubs |
 | `rgraph where --json --compact` | `WHERE_COMPACT_BUDGET` | `11,000 B` | Compact schema for visual skills (`focus` capped at 2 cards, progressive trimming with `omitted` telemetry) |
 | `rgraph where --json` | `WHERE_JSON_BUDGET` | `20,000 B` | Full JSON compass with progressive trimming when oversized |
 

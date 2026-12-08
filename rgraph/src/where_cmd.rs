@@ -10,6 +10,7 @@
 //! `WHERE_JSON_BUDGET` so long-running multi-day threads never overflow tool output limits.
 
 use crate::base;
+use crate::conv::Key;
 use crate::graph::{Graph, Outcome, Record, KINDS};
 use crate::sessions::{self, Session};
 use crate::text::{cut, first_sentence, label, size};
@@ -987,6 +988,49 @@ pub fn render_text(g: &Graph, current: Option<&Session>) -> String {
         }
     }
     out.join("\n")
+}
+
+/// Concise lines describing other active (<=48h) research sessions on the same graph, sorted with
+/// overlapping peers first and marking `[겹침]` whenever a peer touches any non-root branch in
+/// `focus_qs` (or its ancestors/descendants).
+pub fn active_other_sessions(g: &Graph, current_key: Option<&Key>, focus_qs: &[String]) -> Vec<String> {
+    let has_non_root = focus_qs.iter().any(|q| g.get(q).is_some_and(|r| r.under.is_some()));
+    let mut scope: HashSet<String> = HashSet::new();
+    for q in focus_qs {
+        if has_non_root && g.get(q).is_some_and(|r| r.under.is_none()) {
+            continue;
+        }
+        scope.insert(q.clone());
+        scope.extend(g.descendants(q));
+        for anc in g.ancestors(q) {
+            if anc.under.is_some() {
+                scope.insert(anc.id.clone());
+            }
+        }
+    }
+    let mut rows: Vec<(bool, String)> = sessions::all_sessions(&g.path)
+        .into_iter()
+        .filter(|s| s.on() && is_recent_session(s) && current_key.is_none_or(|k| *k != s.key))
+        .map(|o| {
+            let of = session_focus(g, &o);
+            let overlap = !scope.is_empty() && of.touched.iter().any(|q| scope.contains(q));
+            let display_qs = if !of.active.is_empty() { &of.active } else { &of.touched };
+            let where_str = if display_qs.is_empty() {
+                "질문 미지정".to_string()
+            } else {
+                display_qs
+                    .iter()
+                    .take(3)
+                    .map(|q| g.get(q).map(label).unwrap_or_else(|| format!("`{q}`")))
+                    .collect::<Vec<_>>()
+                    .join(", ")
+            };
+            let tag = if overlap { " [겹침]" } else { "" };
+            (overlap, format!("- 대화 {} ({}){tag} — {where_str}", o.key.short(), o.current().map_or("?", |n| n.agent.name())))
+        })
+        .collect();
+    rows.sort_by_key(|(overlap, _)| !*overlap);
+    rows.into_iter().map(|(_, line)| line).collect()
 }
 
 pub fn render_json(g: &Graph, current: Option<&Session>) -> String {

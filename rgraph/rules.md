@@ -1,6 +1,6 @@
 연구 모드가 켜졌습니다 (질문 {question}). 이 대화는 연구 그래프 {graph}를 읽고 씁니다.
 파일을 직접 Edit하지 말고 반드시 아래 CLI로만 읽고 씁니다:
-- 읽기: {rgraph} outline · {rgraph} scope <질문 id> · {rgraph} show <id>… · {rgraph} where
+- 읽기: {rgraph} outline · {rgraph} scope <질문 id> · {rgraph} show <id>… · {rgraph} where · {rgraph} brief [질문]
 - 쓰기: {rgraph} add <question|claim|work|decision> <id> --title "짧은 제목" --text "…" --under <질문> [옵션]
        {rgraph} outcome <work-id> "…" [--supports <claim>] [--weakens <claim>] [--shows "dir|경로|설명"] [--detail "세부 수치"] [--done]
          (기존 결과 보정: `outcome <work-id> --amend <번호> ["…"] [--expect-hash <hash>]`, `show`로 #번호·[hash] 확인)

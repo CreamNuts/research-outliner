@@ -142,6 +142,62 @@ class ScopeTest(ProjectCase):
         self.assertEqual((r.returncode, r.stdout), (1, ""))
         self.assertIn("scope는 Question을 받습니다", r.stderr)
 
+    def test_scope_shows_refuted_refs_open_subtree_and_protects_decisions(self):
+        self.rgraph("add", "claim", "sat-is-enough", "--title", "위성 단독 충분",
+                    "--text", "위성 자료만으로 충분하다.", "--under", "data-q", "--status", "refuted")
+        self.rgraph("set", "fetch-more-stations", "--ref", "scripts/fetch_north.py")
+        # Add 25 live claims so a crowded branch must STILL preserve recent decisions, outcomes & refs
+        for i in range(25):
+            self.rgraph("add", "claim", f"crowd-c-{i}", "--title", f"주장 {i}",
+                        "--text", f"충분히 긴 검증 주장 번호 {i}의 결론 문장입니다.",
+                        "--under", "data-q", "--status", "supported")
+        data_scope = self.rgraph("scope", "data-q").stdout
+        self.assertIn("### 기각된 주장 (재시도 주의)", data_scope)
+        self.assertIn("위성 단독 충분 (`sat-is-enough`) [refuted]", data_scope)
+        self.assertIn("### 핵심 참조 파일 (ref)", data_scope)
+        self.assertIn("scripts/fetch_north.py", data_scope)
+        self.assertIn("logs/compare.md", data_scope)
+        self.assertIn("### 최근 결정", data_scope)
+        self.assertIn("`use-stations`", data_scope)
+
+        # Parent/root scope rolls up open sub-branch pending decisions & running works, skipping parked ones
+        root_scope = self.rgraph("scope", "root-q").stdout
+        self.assertIn("`buy-satellite-license`", root_scope)
+        self.assertIn("`fetch-more-stations`", root_scope)
+        self.assertNotIn("`try-gbm`", root_scope)
+
+    def test_same_date_outcomes_newest_first_full_refs_and_stale_running_frontier(self):
+        # 1. Nine outcomes on the same date -> newest (#9..#5) must appear, not oldest (#1..#5)
+        for i in range(1, 10):
+            self.rgraph("outcome", "fetch-more-stations", f"동일자 측정 차수 #{i} 완료.", "--at", "2026-11-26")
+        sc = self.rgraph("scope", "data-q").stdout
+        br = self.rgraph("brief").stdout
+        self.assertIn("차수 #9 완료", sc)
+        self.assertIn("차수 #9 완료", br)
+        self.assertNotIn("차수 #1 완료", br)
+
+        # 2. 23 distinct refs -> `--full` keeps all 23, budgeted scope keeps 5 and reports omitted count
+        for i in range(23):
+            self.rgraph("set", "fetch-more-stations", "--ref", f"logs/ref-{i:02d}.md")
+        sc_cap = self.rgraph("scope", "data-q").stdout
+        sc_full = self.rgraph("scope", "data-q", "--full").stdout
+        self.assertIn("logs/ref-22.md", sc_full)
+        self.assertIn("logs/ref-00.md", sc_full)
+        self.assertIn("개 더 — rgraph scope data-q --full", sc_cap)
+
+        # 3. Abandoned stale `running` work from months ago MUST NOT outrank fresh branch activity
+        self.rgraph("add", "question", "old-q", "--title", "오래된 분기", "--text", "오래된 질문?",
+                    "--under", "root-q", "--at", "2026-08-01")
+        self.rgraph("add", "work", "w-abandoned", "--title", "방치된 작업", "--text", "닫지 않은 실행.",
+                    "--under", "old-q", "--status", "running", "--at", "2026-08-01")
+        self.rgraph("add", "question", "fresh-q", "--title", "최신 활성 분기", "--text", "최근 질문?",
+                    "--under", "root-q", "--at", "2026-12-08")
+        self.rgraph("add", "work", "w-fresh", "--title", "어제 실험", "--text", "최신 실험 실행.",
+                    "--under", "fresh-q", "--status", "running", "--at", "2026-12-08")
+        self.rgraph("outcome", "w-fresh", "어제 최신 결과 확보.", "--at", "2026-12-08", "--done")
+        br2 = self.rgraph("brief").stdout
+        self.assertIn("활성 최전선: 최신 활성 분기 (`fresh-q`)", br2)
+
 
 class BigScopeTest(BigCase):
     def test_budget_with_follow_up_command(self):
@@ -181,6 +237,70 @@ class ModeContextTest(BigCase):
         self.assertLessEqual(size(text), 9000)
         self.assertIn(f"{command_name()} scope", text)
         self.assertIn("## 질문 `q0`", text)
+        self.assertIn("### 최근 결과", text)
+        self.assertIn("### 사용자 결정 대기", text)
+
+    def test_unfocused_compaction_injects_project_brief_within_hook_budget(self):
+        self.turn_on(SID)
+        r = self.hook("session-start", {"session_id": SID, "source": "compact"})
+        text = json.loads(r.stdout)["hookSpecificOutput"]["additionalContext"]
+        self.assertLessEqual(size(text), 9000)
+        self.assertIn("## 현재 프로젝트 핵심 현황 (open 분기 기준)", text)
+        self.assertIn("`d-pending`", text)
+
+    def test_korean_multibyte_compaction_never_hard_cuts_and_preserves_decisions(self):
+        # Heavy Korean 65-char fields across 3 focuses: must NEVER mid-row cut ("여기서 자름")
+        lines = [
+            {"schema": "research-graph/v3", "project": "kr-heavy"},
+            {"id": "root", "kind": "Question", "title": "루트 목표", "text": "한글로 길게 작성된 전체 연구 목표 문장입니다.", "status": "open", "at": "2026-11-01"},
+        ]
+        for q in ("q-a", "q-b", "q-c"):
+            lines.append({
+                "id": q, "kind": "Question", "title": f"한글 핵심 질문 분기 {q}",
+                "text": f"충분히 긴 한글 질문 설명 문장이 여기에 들어가서 바이트를 차지합니다 ({q})?",
+                "status": "open", "at": "2026-12-01", "under": "root",
+                "positions": [{"at": "2026-12-08", "text": "충분히 긴 한글 입장 문장으로 현재까지의 핵심 측정 결과와 다음 방향을 요약합니다."}],
+            })
+            for i in range(12):
+                lines.append({
+                    "id": f"{q}-c{i}", "kind": "Claim", "title": f"한글 주장 {i}",
+                    "text": f"충분히 긴 한글 주장 문장 번호 {i}이며 세 가지 지표 변화와 이유를 한 줄로 요약합니다.",
+                    "status": "supported" if i < 10 else "refuted", "at": "2026-12-07", "under": q,
+                })
+            for i in range(3):
+                lines.append({
+                    "id": f"{q}-w{i}", "kind": "Work", "title": f"한글 진행 작업 {i}",
+                    "text": f"충분히 긴 한글 작업 설명으로 실험 조건과 비교 대조군 구성을 명확히 적습니다 ({i}).",
+                    "status": "running", "at": "2026-12-08", "under": q,
+                    "need": "충분히 긴 필요성 설명으로 이 실행이 어떤 게이트를 판정하는지 적습니다.",
+                    "expect": "충분히 긴 사전 기대 기준으로 통과와 기각의 경계 수치를 명확히 적습니다.",
+                    "ref": [f"logs/{q}_run_{i}.md"],
+                    "outcomes": [{"at": "2026-12-08", "text": f"중간 측정 결과 {i}: 오차가 기준 대비 크게 줄었으며 안정성이 확인됐다."}],
+                })
+            for i in range(4):
+                lines.append({
+                    "id": f"{q}-d{i}", "kind": "Decision", "title": f"한글 결정 {i}",
+                    "text": f"충분히 긴 한글 결정 문장으로 채택할 방향과 보류할 대안을 명확히 적습니다 ({i}).",
+                    "status": "pending" if i < 2 else "made", "at": "2026-12-08", "under": q, "by": "user",
+                    "why": "충분히 긴 결정 근거 문장으로 수치 비교와 리스크 평가 결과를 상세히 남깁니다." * 2,
+                })
+        Path(self.graph).write_text("\n".join(json.dumps(x, ensure_ascii=False) for x in lines) + "\n", encoding="utf-8")
+        self.turn_on(SID, "q-a")
+        self.rgraph("set", "q-b-w0", "--need", "갱신", session=SID)
+        self.rgraph("set", "q-c-w0", "--need", "갱신", session=SID)
+        # Also test 4 peer sessions where the overlapping peer sorts first
+        for idx, (pq, psid) in enumerate([("q-a", "p1"), ("q-a", "p2"), ("q-b", "p3"), ("q-c", "p4")]):
+            self.turn_on(f"peer-{psid}-0000-4000-8000-00000000000{idx}", pq)
+        r = self.hook("session-start", {"session_id": SID, "source": "compact"})
+        text = json.loads(r.stdout)["hookSpecificOutput"]["additionalContext"]
+        self.assertLessEqual(size(text), 9000)
+        self.assertNotIn("여기서 자름", text)
+        self.assertIn("## 질문 한글 핵심 질문 분기 q-c (`q-c`)", text)
+        self.assertIn("### 사용자 결정 대기", text)
+        self.assertIn("### 진행 중인 작업", text)
+        self.assertIn("### 최근 결과", text)
+        self.assertIn("### 최근 결정", text)
+        self.assertIn("[겹침]", text)
 
 
 if __name__ == "__main__":

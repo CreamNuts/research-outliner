@@ -80,7 +80,7 @@ codex plugin add research@rgraph
 
 - **[Architecture & Lifecycle Mechanics](docs/architecture.md)** — storage layout, `flock` + atomic write path, 3-hook state machine, peer/external drift detection, write-gap pulse, focus rollup filtering, and byte budgets.
 - **[Graph Model & Epistemic Principles](docs/graph-model.md)** — why a 4-record belief graph beats flat memory or experiment logs, `research-graph/v3` invariants, two-tier `check`, writing discipline, and grounded visual skills.
-- **[Cross-Agent & Sandbox Architecture](docs/multi-agent.md)** — Claude Code / Codex / Antigravity abstraction, shared thread keys & seamless handoff, Antigravity `PreInvocation` dedup & 24h refresh, read-only `$HOME` fallback, and sandbox-safe `setup --apply`.
+- **[Cross-Agent & Sandbox Architecture](docs/multi-agent.md)** — Claude Code / Codex / Antigravity abstraction, shared thread keys & seamless handoff, Antigravity `PreInvocation` autonomous wakeup & 8h refresh, read-only `$HOME` fallback, and sandbox-safe `setup --apply`.
 
 ## Reference
 
@@ -91,7 +91,7 @@ codex plugin add research@rgraph
 |---|---|
 | `rgraph init <root-id> --title "…" --text "…" --project <name>` | Initialize `research/graph.jsonl` |
 | `rgraph on [q]` / `rgraph off` / `rgraph rules` | Toggle research mode or print rules read-only |
-| `rgraph outline` / `scope <q>` / `show <id>…` | Tree map, branch scope, and record details (`#N [hash]`) |
+| `rgraph outline` / `scope <q>` / `show <id>…` / `brief [q]` | Tree map, branch scope, record details (`#N [hash]`), and read-only digest |
 | `rgraph where [--json [--compact]]` | Session compass JSON (hard `11 KB` compact / `20 KB` full) |
 | `rgraph add <question\|claim\|work\|decision> <id> …` | Add a validated record |
 | `rgraph outcome <work> "…" [--amend N --expect-hash H]` | Append or safely amend a dated outcome |

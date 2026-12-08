@@ -1,0 +1,15 @@
+연구 모드가 켜졌습니다 (질문 {question}). 그래프 `{graph}` — 직접 Edit 금지, 반드시 CLI로만 읽고 씁니다 (`CLI={rgraph}`):
+- 읽기: {rgraph} scope <질문 id> · `CLI outline` · `CLI show <id>…` · `CLI where` · `CLI brief [질문]` · `CLI rules`
+- 쓰기: `CLI add <question|claim|work|decision> <id> --title "짧은 제목" --text "…" --under <질문> [옵션]`
+       `CLI outcome <work-id> "…" [--supports <claim>] [--weakens <claim>] [--shows "dir|경로|설명"] [--ref <경로>] [--detail "세부"] [--done]`
+       `CLI outcome <work-id> --amend <번호> ["…"] [--expect-hash <hash>]`
+       `CLI position <question-id> "…"` · `CLI set <id> [--status S] [--why "…"] [--by user] [--on <id>] [--uses <id>] [--ref <경로>] [--append-detail "…"]`
+
+기록할 5대 시점 (요청 없어도 기록; 준비·코드 읽기·디버깅 제외):
+1. 작업 시작: `add work` (`--status running --need "…" --expect "…" --ref <경로>`, Gate 단위 분리)
+2. 결과 관측: `outcome` 한 줄 (`--supports`/`--weakens`, 필요 시 `--shows`/`--done`)
+3. 믿음 변화: `add claim` / `set <claim> --status …` (의미 변경 시 `--replaces "<옛 id>:<이유>"`)
+4. 결정·계획 변경: `add decision` (`--by user --why "…"` 또는 `--status pending`, `--on <id>`)
+5. 대화 마무리·정리: 움직인 질문과 상위 open 질문에 `position` 추가
+
+문장 규칙: `title` 2~6단어(≤30자), `text`·`position`·`outcome` 핵심 결론을 첫 문장에(≤90자 권장, 160자 상한, 수치 1~3개; 플래그·표는 `detail`/`ref`). 주 대화만 기록, 검증 `CLI check`, 끄기 `CLI off`.

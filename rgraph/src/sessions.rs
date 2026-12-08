@@ -296,6 +296,10 @@ impl Session {
         self.events.iter().rev().find(|e| e.e == "seen").and_then(|e| e.input.as_deref())
     }
 
+    pub fn last_seen_t(&self) -> Option<&str> {
+        self.events.iter().rev().find(|e| e.e == "seen").map(|e| e.t.as_str())
+    }
+
     pub fn last_graph_hash(&self) -> Option<&str> {
         self.events
             .iter()

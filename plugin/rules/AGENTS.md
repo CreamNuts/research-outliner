@@ -5,4 +5,6 @@ Antigravity passes on as plain text. When the user's message is one of these or 
 read `${GEMINI_HOME:-$HOME/.gemini}/config/plugins/research/skills/<name>/SKILL.md` with your shell,
 `<name>` being `research-start`, `research-where`, `research-explain` or `research-import`, and follow it with the rest of the message as its argument.
 Research mode is switched on only by `research-start` (`/research-start`), never because the
-user talks about research.
+user talks about research. When a conversation outside research mode needs read-only context from a
+project's `research/graph.jsonl`, run `${GEMINI_HOME:-$HOME/.gemini}/config/plugins/research/bin/rgraph brief`
+instead of reading the raw JSONL file directly.

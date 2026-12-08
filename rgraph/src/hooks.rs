@@ -8,7 +8,7 @@ use crate::base::{self, Error, Result};
 use crate::conv::{thread_from_env, Agent, Caller, Native};
 use crate::graph::{self, load, Graph};
 use crate::sessions::{self, Active, New, Session};
-use crate::text::{cut, label, mode_context, rules, size, HOOK_BUDGET};
+use crate::text::{cut, label, mode_context, rules_compact, size, HOOK_BUDGET};
 use crate::where_cmd;
 use indexmap::IndexSet;
 use serde_json::{json, Map, Value};
@@ -16,9 +16,12 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 const PROMPT_LINES: usize = 6;
+const CHANGES_BUDGET: usize = 2400;
 const PULSE_BASE_TURNS: usize = 5;
 const PULSE_BASE_HOURS: f64 = 6.0;
-const AGY_RULES_REFRESH_HOURS: f64 = 24.0;
+const AGY_RULES_REFRESH_HOURS: f64 = 8.0;
+const AGY_AUTONOMOUS_MINS: f64 = 20.0;
+const AGY_NEW_TURN_MINS: f64 = 1.0;
 
 pub const EVENTS: [&str; 3] = ["session-start", "prompt", "session-end"];
 
@@ -31,7 +34,7 @@ enum Source {
 
 enum Event {
     Start(Source),
-    Prompt { input: Option<String> },
+    Prompt { input: Option<String>, invocation_num: Option<u64> },
     End,
 }
 
@@ -58,13 +61,14 @@ fn parse_hook(name: &str, agent: Option<Agent>, stdin: &str) -> Result<Hook> {
         let codex = o.contains_key("turn_id") || rollout || std::env::var_os("PLUGIN_ROOT").is_some();
         (if codex { Agent::Codex } else { Agent::Claude }, text("session_id"), text("prompt"))
     };
+    let invocation_num = o.get("invocationNum").and_then(Value::as_u64);
     let event = match name {
         "session-start" => Event::Start(match text("source").as_deref() {
             Some("resume") => Source::Resume,
             Some("compact") => Source::Compact,
             _ => Source::New,
         }),
-        "prompt" => Event::Prompt { input },
+        "prompt" => Event::Prompt { input, invocation_num },
         _ => Event::End,
     };
     let native = id.and_then(|id| Native::new(agent, &id));
@@ -122,13 +126,13 @@ fn touched(g: &Graph, s: &Session) -> (Vec<String>, Vec<String>) {
 
 fn mode(a: &Active, rgraph: &str) -> Result<String> {
     let g = load(&a.graph)?;
-    let (qs, _) = touched(&g, &a.session);
-    Ok(mode_context(&g, rgraph, &a.session.key.short(), &qs, HOOK_BUDGET))
+    Ok(mode_with_budget(a, &g, rgraph, HOOK_BUDGET))
 }
 
 fn mode_with_budget(a: &Active, g: &Graph, rgraph: &str, budget: usize) -> String {
     let (qs, _) = touched(g, &a.session);
-    mode_context(g, rgraph, &a.session.key.short(), &qs, budget)
+    let others = where_cmd::active_other_sessions(g, Some(&a.session.key), &qs);
+    mode_context(g, rgraph, &a.session.key.short(), &qs, &others, budget)
 }
 
 fn active(h: &Hook, reopen: bool) -> Result<Option<Active>> {
@@ -176,7 +180,7 @@ fn changes(a: &Active, g: &Graph, cur_hash: Option<&str>) -> Vec<String> {
                     || g.used_by(&r.id).iter().any(|u| g.home(&u.id).is_some_and(|h| scope.contains(h)))
                     || bears_in_scope;
                 if in_scope {
-                    lines.push(format!("- 다른 대화 {}가 `{}`를 고쳤습니다: {}", other.key.short(), r.id, cut(&r.text, 90)));
+                    lines.push(format!("- 다른 대화 {}가 `{}`를 고쳤습니다: {}", other.key.short(), cut(&r.id, 60), cut(&r.text, 90)));
                 }
             }
         }
@@ -196,12 +200,26 @@ fn changes(a: &Active, g: &Graph, cur_hash: Option<&str>) -> Vec<String> {
         lines.truncate(PROMPT_LINES);
         lines.push(format!("- … {more}건 더 — rgraph show <id>"));
     }
+    // Enforce CHANGES_BUDGET so long record IDs or many peer updates can never blow HOOK_BUDGET.
+    let mut extra = 0usize;
+    while lines.len() > 1 && size(&lines.join("\n")) > CHANGES_BUDGET {
+        let popped = lines.pop().unwrap_or_default();
+        if !popped.starts_with("- … ") {
+            extra += 1;
+        }
+    }
+    if extra > 0 {
+        let note = format!("- … {extra}건 더 — rgraph show <id>");
+        if size(&lines.join("\n")) + size(&note) + 1 <= CHANGES_BUDGET {
+            lines.push(note);
+        }
+    }
     lines
 }
 
-/// Write-gap reminder pulse (with exponential backoff) and periodic rules refresh for Antigravity
-/// (which has no `SessionStart(compact)` event). Never fires on newcomer turns or mode-off turns.
-fn maybe_pulse(a: &Active, g: &Graph, agent: Agent, rgraph: &str) -> Option<(String, bool)> {
+/// Write-gap reminder pulse (with exponential backoff) and periodic compact-rules + focus refresh
+/// for Antigravity (which has no `SessionStart(compact)` event). Never fires on newcomer or mode-off turns.
+fn maybe_pulse(a: &Active, g: &Graph, agent: Agent, rgraph: &str, max_budget: usize) -> Option<(String, bool)> {
     let gap = a.session.write_gap();
     let seen_since_write = gap.seen_since_write + 1;
     let seen_since_nudge = gap.seen_since_nudge + 1;
@@ -268,18 +286,24 @@ fn maybe_pulse(a: &Active, g: &Graph, agent: Agent, rgraph: &str) -> Option<(Str
             "연구 모드 주기 갱신 ({focus_label}, 대화 {}): 마지막 그래프 기록 이후 {seen_since_write}턴{hrs_str} 경과.{status_line}",
             a.session.key.short()
         );
-        let body = rules(rgraph, &a.graph, primary_id, &a.session.key.short());
+        let avail = max_budget.saturating_sub(size(&header) + 2);
+        let rules_only = rules_compact(rgraph, &a.graph, primary_id, &a.session.key.short());
+        let body = if avail >= size(&rules_only) + 900 {
+            mode_with_budget(a, g, rgraph, avail)
+        } else {
+            rules_only
+        };
         return Some((format!("{header}\n\n{body}"), true));
     }
 
     let msg = format!(
-        "연구 모드 켜짐 ({focus_label}, 대화 {}): 마지막 그래프 기록 이후 {seen_since_write}턴{hrs_str} 경과.{status_line}\n새 실험 결과·판단·결정이 생겼으면 {rgraph} CLI로 기록하고, 단순 탐색·질문이면 무시하세요 (전체 규칙: {rgraph} rules).",
+        "연구 모드 켜짐 ({focus_label}, 대화 {}): 마지막 그래프 기록 이후 {seen_since_write}턴{hrs_str} 경과.{status_line}\n새 실험·결과·판단·결정이 생겼으면 {rgraph} CLI(`add work` · `outcome` · `position` · `add decision`)로 기록하고, 단순 탐색·질문이면 무시하세요 (전체 규칙: {rgraph} rules).",
         a.session.key.short()
     );
     Some((msg, false))
 }
 
-fn prompt(h: &Hook, input: Option<&str>, rgraph: &str) -> Result<Option<String>> {
+fn prompt(h: &Hook, input: Option<&str>, invocation_num: Option<u64>, rgraph: &str) -> Result<Option<String>> {
     let Some(a) = active(h, false)? else { return Ok(None) };
     let mut hash = None;
     if h.agent == Agent::Antigravity {
@@ -288,7 +312,15 @@ fn prompt(h: &Hook, input: Option<&str>, rgraph: &str) -> Result<Option<String>>
             if a.newcomer {
                 return mode(&a, rgraph).map(Some);
             }
-            return Ok(None);
+            // In autonomous research loops (background task/subagent completions), Antigravity wakes up
+            // repeatedly with the same `lastUserInput`. Allow re-evaluation when >= 20 min elapsed
+            // or a fresh turn (`invocationNum == 1`) arrives >= 1 min after the previous `seen`.
+            let mins = base::minutes_since(a.session.last_seen_t());
+            let autonomous_cycle = mins.is_finite()
+                && (mins >= AGY_AUTONOMOUS_MINS || (invocation_num == Some(1) && mins >= AGY_NEW_TURN_MINS));
+            if !autonomous_cycle {
+                return Ok(None);
+            }
         }
         hash = Some(digest);
     }
@@ -302,22 +334,40 @@ fn prompt(h: &Hook, input: Option<&str>, rgraph: &str) -> Result<Option<String>>
     let mut parts = Vec::new();
     let mut nudge_rules: Option<bool> = None;
     if a.newcomer {
-        let mode_budget = HOOK_BUDGET.saturating_sub(changes_bytes + if changes_bytes > 0 { 8 } else { 0 }).max(1200);
+        let mode_budget = HOOK_BUDGET.saturating_sub(changes_bytes + if changes_bytes > 0 { 2 } else { 0 });
         parts.push(mode_with_budget(&a, &g, rgraph, mode_budget));
-    } else if let Some((pulse_msg, is_rules)) = maybe_pulse(&a, &g, h.agent, rgraph) {
-        if size(&pulse_msg) + changes_bytes + 8 <= HOOK_BUDGET {
-            parts.push(pulse_msg);
-            nudge_rules = Some(is_rules);
+    } else {
+        let pulse_budget = HOOK_BUDGET.saturating_sub(changes_bytes + if changes_bytes > 0 { 2 } else { 0 });
+        if let Some((pulse_msg, is_rules)) = maybe_pulse(&a, &g, h.agent, rgraph, pulse_budget) {
+            if size(&pulse_msg) + changes_bytes + if changes_bytes > 0 { 2 } else { 0 } <= HOOK_BUDGET {
+                parts.push(pulse_msg);
+                nudge_rules = Some(is_rules);
+            }
         }
     }
     if let Some(cb) = changes_block {
-        parts.push(cb);
+        let cur = parts.iter().map(|p| size(p)).sum::<usize>() + parts.len().saturating_sub(1) * 2;
+        if cur + size(&cb) + if parts.is_empty() { 0 } else { 2 } <= HOOK_BUDGET {
+            parts.push(cb);
+        }
     }
     sessions::append(&a.graph, &a.session.key, New::Seen { input: hash.as_deref(), hash: cur_hash.as_deref() })?;
     if let Some(is_rules) = nudge_rules {
         let _ = sessions::append(&a.graph, &a.session.key, New::Nudge { rules: is_rules });
     }
-    Ok((!parts.is_empty()).then(|| parts.join("\n\n")))
+    let joined = (!parts.is_empty()).then(|| parts.join("\n\n"));
+    Ok(joined.map(|t| {
+        if size(&t) <= HOOK_BUDGET {
+            t
+        } else {
+            let bytes = t.as_bytes();
+            let end = HOOK_BUDGET.min(bytes.len());
+            match std::str::from_utf8(&bytes[..end]) {
+                Ok(s) => s.to_string(),
+                Err(e) => t[..e.valid_up_to()].to_string(),
+            }
+        }
+    }))
 }
 
 fn end(h: &Hook) -> Result<Option<String>> {
@@ -333,7 +383,7 @@ pub fn run(name: &str, agent: Option<Agent>, stdin: &str, rgraph: &str) -> Resul
     let h = parse_hook(name, agent, stdin)?;
     let text = match &h.event {
         Event::Start(source) => start(&h, *source, rgraph)?,
-        Event::Prompt { input } => prompt(&h, input.as_deref(), rgraph)?,
+        Event::Prompt { input, invocation_num } => prompt(&h, input.as_deref(), *invocation_num, rgraph)?,
         Event::End => end(&h)?,
     };
     Ok(render(&h, text))

@@ -26,7 +26,7 @@ use std::process::exit;
 // --- arguments ---------------------------------------------------------------------------------
 
 const TOP_USAGE: &str = "usage: rgraph [-h] [-V] [--graph GRAPH]
-              {init,on,off,rules,outline,scope,show,where,add,outcome,position,set,check,splice,survey,hook,setup}
+              {init,on,off,rules,outline,scope,show,where,brief,add,outcome,position,set,check,splice,survey,hook,setup}
               ...
 ";
 
@@ -34,15 +34,16 @@ const TOP_HELP: &str = "
 연구 그래프(graph.jsonl v3)를 읽고 쓰는 CLI
 
 positional arguments:
-  {init,on,off,rules,outline,scope,show,where,add,outcome,position,set,check,splice,survey,hook,setup}
+  {init,on,off,rules,outline,scope,show,where,brief,add,outcome,position,set,check,splice,survey,hook,setup}
     init                새 graph.jsonl과 루트 질문 생성
-    on                  이 대화의 연구 모드를 켜고 규칙·지도·범위를 출력
+    on                  이 대화의 연구 모드를 켜고 규칙·지도·현황/범위를 출력
     off                 이 대화의 연구 모드를 끔
     rules               현재 대화의 연구 모드 규칙만 읽기 전용으로 출력
     outline             질문 지도
     scope               한 질문의 범위
     show                기록 상세 (기본 body/detail 접음, --full로 전부)
     where               현재 대화의 프로젝트 내 위치·목적·접점 (--json [--compact])
+    brief               연구 모드를 켜지 않고 읽기 전용으로 지도·활성 최전선·핵심 현황 출력
     add                 새 기록 추가 (question|claim|work|decision)
     outcome             Work에 결과 추가 또는 기존 항목 수정 (--amend <번호>)
     position            Question에 현재 입장 한 줄 추가
@@ -84,11 +85,13 @@ const fn spec(name: &'static str, positionals: &'static [(&'static str, Nargs)],
 const RECORD_OPTS: &[&str] = &["--title", "--text", "--under", "--status", "--at", "--need", "--expect", "--by", "--why",
                                "--on", "--replaces", "--uses", "--ref", "--was", "--body", "--detail", "--append-detail"];
 
-const SPECS: [Spec; 17] = [
+const SPECS: [Spec; 18] = [
     spec("init", &[("root_id", Nargs::One)], &[], &["--title", "--text", "--project", "--at"],
          "usage: rgraph init [-h] [--graph GRAPH] [--project NAME] [--title TITLE] --text TEXT root_id\n",
          "  root_id\n", "  --title TITLE  짧은 제목 (30자 이하 권장, 40자 초과 시 경고)\n  --text TEXT    루트 질문 문장\n  --project NAME 프로젝트 이름\n  --at DATE      YYYY-MM-DD\n"),
-    spec("on", &[("question", Nargs::Any)], &[], &[], "usage: rgraph on [-h] [--graph GRAPH] [question ...]\n", "  question\n", ""),
+    spec("on", &[("question", Nargs::Any)], &["--no-rules"], &[],
+         "usage: rgraph on [-h] [--graph GRAPH] [--no-rules] [question ...]\n",
+         "  question\n", "  --no-rules     규칙·지도 반복 출력 생략 (초점 전환·범위 로드용)\n"),
     spec("off", &[], &[], &[], "usage: rgraph off [-h] [--graph GRAPH]\n", "", ""),
     spec("rules", &[], &[], &[], "usage: rgraph rules [-h] [--graph GRAPH]\n", "", ""),
     spec("outline", &[], &[], &[], "usage: rgraph outline [-h] [--graph GRAPH]\n", "", ""),
@@ -98,6 +101,8 @@ const SPECS: [Spec; 17] = [
          "  ids\n", "  --full         body/detail 전문 포함\n"),
     spec("where", &[], &["--json", "--compact"], &[], "usage: rgraph where [-h] [--graph GRAPH] [--json] [--compact]\n",
          "", "  --json         JSON으로 출력 (research-where·research-explain 스킬용)\n  --compact      --json과 함께 사용: 중복 제거 + 11 KB 하드 상한\n"),
+    spec("brief", &[("question", Nargs::Any)], &[], &[], "usage: rgraph brief [-h] [--graph GRAPH] [question ...]\n",
+         "  question       선택: 특정 질문 id 또는 키워드\n", ""),
     spec("add", &[("kind", Nargs::One), ("id", Nargs::One)], &[], RECORD_OPTS,
          "usage: rgraph add [-h] [--graph GRAPH] kind id [--title TITLE] --text TEXT [--under Q] ...\n",
          "  kind           question|claim|work|decision\n  id             소문자 kebab-case id\n",
@@ -519,6 +524,132 @@ fn cmd_init(a: &Args) -> Result<i32> {
     Ok(0)
 }
 
+enum StartTarget<'a> {
+    None,
+    /// Unambiguous exact match (exact record id / `was` alias, or exact full Question title).
+    Exact(&'a Record),
+    /// Weak or ambiguous candidate matches (token-bounded id or partial title) — never persisted
+    /// as `on.question` without confirmation, preventing false-positive focus locks on free-form prose.
+    Suggestions(Vec<&'a Record>),
+    NotFound,
+}
+
+fn is_id_char(c: char) -> bool {
+    c.is_ascii_alphanumeric() || c == '-' || c == '_' || c == '.'
+}
+
+/// Checks whether `needle` appears in `haystack` at ASCII identifier boundaries (so `data-q` never
+/// matches `data-quality`, `ood` never matches `good`, and `eval` never matches `retrieval`).
+fn contains_id_token(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let mut start = 0;
+    while let Some(rel) = haystack[start..].find(needle) {
+        let idx = start + rel;
+        let end = idx + needle.len();
+        let left_ok = haystack[..idx].chars().next_back().is_none_or(|c| !is_id_char(c));
+        let right_ok = haystack[end..].chars().next().is_none_or(|c| !is_id_char(c));
+        if left_ok && right_ok {
+            return true;
+        }
+        start = idx + needle.chars().next().map_or(1, char::len_utf8);
+    }
+    false
+}
+
+/// Checks whether `needle` appears in `haystack` bounded by whitespace or punctuation (so Korean
+/// title `"평가"` never matches inside `"재평가하자"`).
+fn contains_word_phrase(haystack: &str, needle: &str) -> bool {
+    if needle.is_empty() {
+        return false;
+    }
+    let is_sep = |c: char| c.is_whitespace() || matches!(c, '`' | '"' | '\'' | ',' | '.' | ':' | ';' | '(' | ')' | '[' | ']' | '/' | '?' | '!');
+    let mut start = 0;
+    while let Some(rel) = haystack[start..].find(needle) {
+        let idx = start + rel;
+        let end = idx + needle.len();
+        let left_ok = haystack[..idx].chars().next_back().is_none_or(is_sep);
+        let right_ok = haystack[end..].chars().next().is_none_or(is_sep);
+        if left_ok && right_ok {
+            return true;
+        }
+        start = idx + needle.chars().next().map_or(1, char::len_utf8);
+    }
+    false
+}
+
+fn resolve_start_target<'a>(g: &'a graph::Graph, want: &str) -> StartTarget<'a> {
+    if want.is_empty() {
+        return StartTarget::None;
+    }
+    // 1. Exact ID or `was` alias match on the full argument
+    if let Some(r) = g.get(want) {
+        return StartTarget::Exact(r);
+    }
+    let q_lower = want.to_lowercase();
+    let questions: Vec<&Record> = g.records.values().filter(|r| r.kind == "Question").collect();
+    // 2. Exact full title match (case-insensitive; open preferred over non-open)
+    let mut exact_titles: Vec<&Record> = questions
+        .iter()
+        .copied()
+        .filter(|r| r.title.as_deref().is_some_and(|t| base::strip(t).to_lowercase() == q_lower))
+        .collect();
+    if !exact_titles.is_empty() {
+        let open_only: Vec<&Record> = exact_titles.iter().copied().filter(|r| r.status == "open").collect();
+        if !open_only.is_empty() && open_only.len() < exact_titles.len() {
+            exact_titles = open_only;
+        }
+        exact_titles.sort_by_key(|r| (r.status != "open", r.line));
+        if exact_titles.len() == 1 {
+            return StartTarget::Exact(exact_titles[0]);
+        }
+        exact_titles.truncate(5);
+        return StartTarget::Suggestions(exact_titles);
+    }
+    // Single-character queries are too ambiguous for fuzzy suggestion matching
+    if base::len(want) < 2 {
+        return StartTarget::NotFound;
+    }
+    // 3. Token-bounded candidate suggestions (never persisted blindly as `on.question`)
+    let mut cands: Vec<&Record> = Vec::new();
+    let mut seen: HashSet<&str> = HashSet::new();
+    // 3a. Exact ID tokens appearing in prose (e.g. `data-q` in `data-q 겨울 오차 분석하자`, or both in `ood 말고 aug-q`)
+    for r in &questions {
+        if base::len(&r.id) >= 2 && contains_id_token(&q_lower, &r.id.to_lowercase()) && seen.insert(r.id.as_str()) {
+            cands.push(r);
+        }
+    }
+    // 3b. Exact full title phrase bounded by whitespace/punctuation in prose (e.g. `신뢰도 보정 이어서 하자`)
+    for r in &questions {
+        if let Some(t) = r.title.as_deref().map(base::strip).filter(|t| base::len(t) >= 2) {
+            if contains_word_phrase(&q_lower, &t.to_lowercase()) && seen.insert(r.id.as_str()) {
+                cands.push(r);
+            }
+        }
+    }
+    // 3c. Partial id/title match when the query is a short keyword (<= 2 words)
+    if cands.is_empty() && want.split_whitespace().count() <= 2 {
+        for r in &questions {
+            let id_l = r.id.to_lowercase();
+            let title_l = r.title.as_deref().map(|t| base::strip(t).to_lowercase()).unwrap_or_default();
+            if (id_l.contains(&q_lower) || (!title_l.is_empty() && title_l.contains(&q_lower))) && seen.insert(r.id.as_str()) {
+                cands.push(r);
+            }
+        }
+    }
+    if !cands.is_empty() {
+        let open_only: Vec<&Record> = cands.iter().copied().filter(|r| r.status == "open").collect();
+        if !open_only.is_empty() && open_only.len() < cands.len() {
+            cands = open_only;
+        }
+        cands.sort_by_key(|r| (r.status != "open", r.line));
+        cands.truncate(5);
+        return StartTarget::Suggestions(cands);
+    }
+    StartTarget::NotFound
+}
+
 fn cmd_on(a: &Args) -> Result<i32> {
     let caller = Caller::from_env();
     let key = caller.keys().into_iter().next().ok_or_else(|| {
@@ -527,20 +658,140 @@ fn cmd_on(a: &Args) -> Result<i32> {
     let graph = resolve_graph(a.graph.as_deref(), &caller)?;
     let g = load(&graph)?;
     let want = base::strip(&a.many("question").join(" ")).trim_matches('`').to_string();
-    let target = (!want.is_empty()).then(|| g.get(&want)).flatten();
-    let question = target.map(|t| t.id.as_str());
+    let no_rules = a.flag("--no-rules");
+    let prior_focus = where_cmd::session_focus(&g, &sessions::load_session(&graph, &key)).active;
+    let resolved = resolve_start_target(&g, &want);
+
+    let restored_q: Option<&str> = match &resolved {
+        StartTarget::None => prior_focus
+            .first()
+            .filter(|qid| g.get(qid).is_some_and(|r| r.kind == "Question"))
+            .map(String::as_str),
+        _ => None,
+    };
+    let question: Option<&str> = match &resolved {
+        StartTarget::Exact(record) => Some(g.home(&record.id).unwrap_or(record.id.as_str())),
+        StartTarget::None => restored_q,
+        _ => None,
+    };
     sessions::append(&graph, &key, New::On { question, graph: &graph, native: caller.native.as_ref() })?;
     sessions::point(&caller, &sessions::Found { graph: graph.clone(), key: key.clone() });
-    let mut parts = vec![text::rules(&rgraph_command(), &graph, question, &key.short()), text::outline(&g, text::OUTLINE_BUDGET)];
-    match target {
-        None if !want.is_empty() => {
-            parts.push(format!("질문 `{want}`를 그래프에서 찾지 못했습니다. 위 질문 지도의 id로 rgraph scope <id>를 보세요."))
-        }
-        None => {}
-        Some(t) => {
-            let (text, ids) = text::scope(&g, g.home(&t.id).unwrap_or(&t.id), Some(text::ON_SCOPE_BUDGET))?;
+
+    let focus_for_others: Vec<String> = question.map(|q| vec![q.to_string()]).unwrap_or_default();
+    let others = where_cmd::active_other_sessions(&g, Some(&key), &focus_for_others);
+
+    let mut parts = Vec::new();
+    if !no_rules {
+        parts.push(text::rules(&rgraph_command(), &graph, question, &key.short()));
+        parts.push(text::outline(&g, text::OUTLINE_BUDGET));
+    }
+    match resolved {
+        StartTarget::Exact(record) => {
+            let qid = g.home(&record.id).unwrap_or(&record.id);
+            let (text, ids) = text::scope(&g, qid, Some(text::ON_SCOPE_BUDGET))?;
             parts.push(text);
+            if !others.is_empty() {
+                parts.push(format!("### 함께 켜진 다른 대화\n{}", others.join("\n")));
+            }
             sessions::append(&graph, &key, New::Read(&ids))?;
+        }
+        StartTarget::Suggestions(cands) => {
+            let listed: Vec<String> = cands.iter().map(|c| text::label(c)).collect();
+            parts.push(format!(
+                "입력 `{want}`와 관련된 질문 후보: {} — 초점을 고정하려면 `rgraph on --no-rules <id>`로 선택하세요.",
+                listed.join(", ")
+            ));
+            let brief = text::project_brief(&g, &others, text::ON_BRIEF_BUDGET);
+            if !brief.is_empty() {
+                parts.push(brief);
+            }
+        }
+        StartTarget::NotFound => {
+            parts.push(format!("질문 `{want}`를 그래프에서 찾지 못했습니다. 위 질문 지도의 id로 rgraph scope <id>를 보세요."));
+            let brief = text::project_brief(&g, &others, text::ON_BRIEF_BUDGET);
+            if !brief.is_empty() {
+                parts.push(brief);
+            }
+        }
+        StartTarget::None => {
+            if let Some(prev_q) = restored_q {
+                let lbl = g.get(prev_q).map(text::label).unwrap_or_else(|| format!("`{prev_q}`"));
+                parts.push(format!("이전 초점 질문 {lbl}의 범위를 이어서 불러왔습니다."));
+                let (text, ids) = text::scope(&g, prev_q, Some(text::ON_SCOPE_BUDGET))?;
+                parts.push(text);
+                if !others.is_empty() {
+                    parts.push(format!("### 함께 켜진 다른 대화\n{}", others.join("\n")));
+                }
+                sessions::append(&graph, &key, New::Read(&ids))?;
+            } else {
+                let brief = text::project_brief(&g, &others, text::ON_BRIEF_BUDGET);
+                if !brief.is_empty() {
+                    parts.push(brief);
+                }
+            }
+        }
+    }
+    say(&parts.join("\n\n"));
+    Ok(0)
+}
+
+/// Pure read-only deterministic project digest (never requires a session ID, never writes logs or
+/// pointers) so read-only / presentation / forked sessions do not have to read raw `graph.jsonl`.
+fn cmd_brief(a: &Args) -> Result<i32> {
+    let caller = Caller::from_env();
+    let graph = resolve_graph(a.graph.as_deref(), &caller)?;
+    let g = load(&graph)?;
+    let peeked = sessions::peek(&caller).filter(|p| p.graph == graph);
+    let cur_key = peeked.as_ref().map(|p| &p.session.key);
+    let want = base::strip(&a.many("question").join(" ")).trim_matches('`').to_string();
+    let resolved = resolve_start_target(&g, &want);
+    let mut parts = vec![text::outline(&g, text::OUTLINE_BUDGET)];
+    match resolved {
+        StartTarget::Exact(record) => {
+            let qid = g.home(&record.id).unwrap_or(&record.id);
+            let others = where_cmd::active_other_sessions(&g, cur_key, &[qid.to_string()]);
+            let (text, _) = text::scope(&g, qid, Some(text::ON_SCOPE_BUDGET))?;
+            parts.push(text);
+            if !others.is_empty() {
+                parts.push(format!("### 함께 켜진 다른 대화\n{}", others.join("\n")));
+            }
+        }
+        StartTarget::Suggestions(cands) if cands.len() == 1 => {
+            let qid = cands[0].id.as_str();
+            let others = where_cmd::active_other_sessions(&g, cur_key, &[qid.to_string()]);
+            parts.push(format!("입력 `{want}`에서 질문 {}를 선택했습니다.", text::label(cands[0])));
+            let (text, _) = text::scope(&g, qid, Some(text::ON_SCOPE_BUDGET))?;
+            parts.push(text);
+            if !others.is_empty() {
+                parts.push(format!("### 함께 켜진 다른 대화\n{}", others.join("\n")));
+            }
+        }
+        StartTarget::Suggestions(cands) => {
+            let listed: Vec<String> = cands.iter().map(|c| text::label(c)).collect();
+            parts.push(format!(
+                "입력 `{want}`에 여러 질문이 일치합니다: {} — 특정 분기는 `rgraph brief <id>` 또는 `rgraph scope <id>`로 보세요.",
+                listed.join(", ")
+            ));
+            let others = where_cmd::active_other_sessions(&g, cur_key, &[]);
+            let brief = text::project_brief(&g, &others, text::ON_BRIEF_BUDGET);
+            if !brief.is_empty() {
+                parts.push(brief);
+            }
+        }
+        StartTarget::NotFound => {
+            parts.push(format!("질문 `{want}`를 그래프에서 찾지 못했습니다. 아래 전체 현황과 질문 지도를 참고하세요."));
+            let others = where_cmd::active_other_sessions(&g, cur_key, &[]);
+            let brief = text::project_brief(&g, &others, text::ON_BRIEF_BUDGET);
+            if !brief.is_empty() {
+                parts.push(brief);
+            }
+        }
+        StartTarget::None => {
+            let others = where_cmd::active_other_sessions(&g, cur_key, &[]);
+            let brief = text::project_brief(&g, &others, text::ON_SCOPE_BUDGET);
+            if !brief.is_empty() {
+                parts.push(brief);
+            }
         }
     }
     say(&parts.join("\n\n"));
@@ -1031,6 +1282,7 @@ fn main() {
                 "scope" => cmd_scope(&a),
                 "show" => cmd_show(&a),
                 "where" => cmd_where(&a),
+                "brief" => cmd_brief(&a),
                 "add" => cmd_add(&a),
                 "outcome" => cmd_outcome(&a),
                 "position" => cmd_position(&a),

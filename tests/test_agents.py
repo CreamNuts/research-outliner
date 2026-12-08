@@ -148,12 +148,15 @@ class ThreadTest(AgentCase):
         self.assertEqual(self.pointer(X), [self.graph, k])
         self.assertEqual((self.home / "threads" / file_name(k)).read_text().splitlines(), [self.graph, k])
 
-    def test_antigravity_24h_rules_refresh_fires_once_and_resets(self):
-        k = self.turn_on(G, "data-q", agent="antigravity", thread=T, minutes_ago=25 * 60)
+    def test_antigravity_8h_mode_refresh_fires_once_and_resets(self):
+        k = self.turn_on(G, "data-q", agent="antigravity", thread=T, minutes_ago=9 * 60)
         r1 = self.hook("prompt", self.agy(G, "PreInvocation", lastUserInput="오랜만이야", invocationNum=1), agent="antigravity", thread=T)
         txt = self.injected(r1)
         self.assertIn("연구 모드 주기 갱신", txt)
         self.assertIn("연구 모드가 켜졌습니다 (질문 `data-q`)", txt)
+        self.assertIn("질문 지도", txt)
+        self.assertIn("## 질문 `data-q`", txt)
+        self.assertLessEqual(len(txt.encode("utf-8")), 9000)
         self.assertEqual(self.log(k)[-1]["e"], "nudge")
         self.assertTrue(self.log(k)[-1]["rules"])
         # Same input and next fresh input do NOT re-send rules immediately
@@ -161,6 +164,33 @@ class ThreadTest(AgentCase):
         self.assertEqual(json.loads(r2.stdout), {})
         r3 = self.hook("prompt", self.agy(G, "PreInvocation", lastUserInput="다음 턴", invocationNum=1), agent="antigravity", thread=T)
         self.assertEqual(json.loads(r3.stdout), {})
+
+    def test_antigravity_autonomous_wakeup_re_evaluates_same_input_after_gap(self):
+        k = self.turn_on(G, "data-q", agent="antigravity", thread=T, minutes_ago=40)
+        other = self.turn_on("c-peer", "data-q", minutes_ago=35)
+        call = lambda n: self.hook("prompt", self.agy(G, "PreInvocation", lastUserInput="계속 돌려줘", invocationNum=n), agent="antigravity", thread=T)
+        # Initial user prompt records `seen` with hashed input; immediate tool-loop call #2 stays silent
+        self.assertEqual(json.loads(call(1).stdout), {})
+        self.assertEqual(json.loads(call(2).stdout), {})
+        # Backdate the previous `seen` by 25 minutes to simulate an autonomous background wakeup
+        # with unchanged `lastUserInput` while a peer wrote to `data-q`
+        p = self.log_file(k)
+        rows = [json.loads(l) for l in p.read_text(encoding="utf-8").splitlines() if l.strip()]
+        from util import now
+        rows[-1]["t"] = now(25)
+        p.write_text("\n".join(json.dumps(x, ensure_ascii=False) for x in rows) + "\n", encoding="utf-8")
+        self.log_append(other, "write", ids=["fetch-more-stations"])
+        woke = self.injected(call(3))
+        self.assertIn(f"다른 대화 {short(other)}가 `fetch-more-stations`", woke)
+        # Immediate follow-up tool call #4 stays deduped again
+        self.assertEqual(json.loads(call(4).stdout), {})
+        # Fresh autonomous turn (`invocationNum=1`) after >= 1 min also re-evaluates
+        rows2 = [json.loads(l) for l in p.read_text(encoding="utf-8").splitlines() if l.strip()]
+        rows2[-1]["t"] = now(2)
+        p.write_text("\n".join(json.dumps(x, ensure_ascii=False) for x in rows2) + "\n", encoding="utf-8")
+        self.log_append(other, "write", ids=["use-stations"])
+        woke2 = self.injected(call(1))
+        self.assertIn(f"다른 대화 {short(other)}가 `use-stations`", woke2)
 
 
 class ShapeTest(AgentCase):
