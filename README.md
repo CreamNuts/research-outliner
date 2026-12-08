@@ -8,6 +8,7 @@
   <a href="#how-it-works">How it works</a> ·
   <a href="#install">Install</a> ·
   <a href="#design-choices">Design choices</a> ·
+  <a href="#docs">Docs</a> ·
   <a href="#reference">CLI &amp; Schema</a>
 </p>
 
@@ -75,6 +76,12 @@ codex plugin add research@rgraph
 - **CLI-only writes with safe edits.** Letting agents edit JSONL directly invites silent corruption and lost lines. `rgraph` validates every mutation under a file lock, refuses writes on broken files, and supports in-place `outcome --amend --expect-hash` while archiving replaced text into `detail`.
 - **Hard byte budgets everywhere.** Compaction/takeover hooks cap at `9 KB` and `where --json --compact` caps at `11 KB`, so large multi-month research graphs never blow up context windows or shell outputs.
 
+## Docs
+
+- **[Architecture & Lifecycle Mechanics](docs/architecture.md)** — storage layout, `flock` + atomic write path, 3-hook state machine, peer/external drift detection, write-gap pulse, focus rollup filtering, and byte budgets.
+- **[Graph Model & Epistemic Principles](docs/graph-model.md)** — why a 4-record belief graph beats flat memory or experiment logs, `research-graph/v3` invariants, two-tier `check`, writing discipline, and grounded visual skills.
+- **[Cross-Agent & Sandbox Architecture](docs/multi-agent.md)** — Claude Code / Codex / Antigravity abstraction, shared thread keys & seamless handoff, Antigravity `PreInvocation` dedup & 24h refresh, read-only `$HOME` fallback, and sandbox-safe `setup --apply`.
+
 ## Reference
 
 <details>
@@ -122,6 +129,7 @@ codex plugin marketplace upgrade rgraph && codex plugin add research@rgraph
 plugin/                           Installable plugin (manifests, hooks, rules, 4 skills, bin/)
 rgraph/                           Rust CLI source package (excluded from plugin installs)
 assets/                           README visuals (excluded from plugin installs)
+docs/                             Architecture, graph model, and cross-agent design docs
 scripts/                          Cross-platform release build & fingerprint scripts
 tests/                            End-to-end CLI & hook test suite (synthetic fixtures)
 .github/workflows/                CI test + hygiene lint and tag-driven GitHub Releases
