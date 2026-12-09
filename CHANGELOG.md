@@ -4,6 +4,38 @@ All notable changes to the `research` plugin and `rgraph` CLI are documented in 
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.0.3] - 2026-12-09
+
+Focused on visual-skill user experience (`research-where` and `research-explain`) and reliable, truncation-free `rgraph where` snapshots on mature multi-week graphs.
+
+### Added
+
+- **Epistemic context in `rgraph where --json`**: Added separate `refuted_claims` (up to 2 non-replaced refuted dead-ends in scope, keeping `key_claims` live-only) and `recent_decisions` (up to 2 `made` decisions with `why` rationale), trimmed early before core milestones/focus evidence under tight budgets so `research-explain` gets failure history and pivot rationale in a single call.
+- **Complete omitted telemetry**: Added `path_omitted` and `pending_omitted` alongside dynamically derived `siblings_omitted` and `children_omitted` counts so `+k` chips and `…` breadcrumbs stay accurate after trimming.
+
+### Changed
+
+- **Clearer, concrete `research-explain` storyboards (`No Naked Metaphors`)**:
+  - Replaced abstract Rule 3 examples with domain-neutral action translations and added an explicit `No Naked Metaphors` rule requiring every metaphorical nickname to pair inline with its concrete physical/implementation operation.
+  - Added a compact 1-line mechanism spec (`무엇을 · 언제 · 누가 정함`) to STEP 3 cards, tightened card counts (STEP 2 ≤ 2, STEP 3 ≤ 3) and normal desktop height (`~1350px`, `<1600px`), added theme-independent visual distinction (`--info` dashed/outline vs. `--accent` solid fill + `--foreground` badge labels), and wired `refuted_claims`, `recent_decisions`, and `rgraph brief` into Rule 2.
+- **Grounded, scannable `research-where` compasses**:
+  - Simplified KPI grounding so KPI values come strictly from recorded `focus[].running/recent_done[].outcomes[]` or `key_claims` counts—never from `milestones[].summary` (stepper-only) or `…`-truncated strings.
+  - Aligned non-focus sibling card instructions with compact sibling slimming, documented `path_omitted`, `pending_omitted`, and title-only fallback when a milestone `summary` is trimmed, and instructed both visual skills to read per-invocation redirect files (`where-<short>.json`) with the file-reading tool instead of shell `cat`.
+- **`rgraph where --json --compact` tightened to `9,000 B` (matching `HOOK_BUDGET`)**:
+  - Slimmed focused compact projections (stubbed intermediate ancestors, non-focused roots, and child questions; dropped redundant `under`/`under_title`/`at` on `focus[0]` works and duplicate `project_pending` entries; preserved `ref` paths on `focus[0]` works).
+  - Replaced 6-pass ad-hoc trimming with a single value-ordered trim ladder (`MilestoneTrim`, `TrimOutcome`) that trims surplus milestones to a status-balanced floor (1 latest `done`, up to 2 newest `running`, 1 next `planned`) before touching siblings, pending decisions, overlapping peers, or focus works.
+  - In both `--json` and `--json --compact`, the focused root is pinned at `roots[0]` before any root truncation, active works rank by `(in_session, latest_date, line)` before chronological display, and many-root graphs trim in O(R log R) time.
+
+### Fixed
+
+- **Live `running` & `planned` milestones silently dropped under compact budget**: Replaced tail-`pop()` trimming on `milestones` with priority-aware status-balanced trimming so active `running`, next `planned`, and newest `done` works survive together.
+- **Newest / `in_session` active works displaced by older works**: Unified selection and trimming priority on `(in_session, latest_date, line)` for both `focus[0]` works and `milestones`, so recently updated or `in_session` works are never dropped ahead of older inactive runs.
+- **`rgraph where` text mode hiding `running` works**: Selected `running` and `planned` works separately under `FOCUS_WORK_CAP` so newer `planned` items can no longer displace live `running` works.
+- **Hard byte caps exceeded on deep paths or oversized labels/IDs**: Bounded `graph.project` upfront, added ancestor elision and oversized-title shrinking in emergency trimming, and introduced a bounded fallback response preserving consumer keys (`focus`, `roots`, `milestones`, `wrap`) strictly within `9,000 B` (compact) and `20,000 B` (full).
+- **Open grandchildren leaking from `parked` branches**: Replaced flat `descendants()` filtering with open-only BFS (`open_subtree_questions`) so an `open` grandchild under a `parked` intermediate question no longer leaks into focus milestones or claims, while explicit focus on a non-open question continues to work.
+- **Full-mode `milestone.summary` preservation**: Restricted `done` milestone `summary` stripping to compact emergency trimming so full `--json` keeps `summary` on every retained milestone.
+- **Date-relative `tests/test_survey.py`**: Made the fixture's running-work date relative to today so the test suite stays deterministic across calendar dates.
+
 ## [0.0.2] - 2026-12-09
 
 Focused on start-time context ergonomics, mature-branch legibility, autonomous-loop hook continuity, and read-only graph access.

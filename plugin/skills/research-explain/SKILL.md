@@ -21,7 +21,8 @@ printed nothing or `command not found`, run it yourself now with your shell tool
 
 The plugin root is the folder two levels above this file (`<plugin root>/skills/research-explain/SKILL.md`).
 Never pipe `rgraph where --json` through `head` or `tail` (truncating JSON breaks parsing). If your shell still
-truncates stdout, redirect to `<graph dir>/.graph/where.json` and read that file directly.
+truncates stdout, redirect to a per-invocation file such as `<graph dir>/.graph/where.json` (or `where-<short>.json`
+using the session short id when another session is active) and read it with your file-reading tool (never `cat` in shell).
 
 ## Role (distinct from `research-where`)
 
@@ -48,7 +49,7 @@ Write for **one clear baseline reader**, regardless of research domain:
 ## Rule 2 — Grounding Before Drawing (Overrides Card Counts — Zero Fabrication)
 
 1. Check whether the `rgraph where --json` output is valid JSON or a CLI error:
-   - **Valid JSON with `session != null`:** read `focus[0]`, `milestones`, `key_claims`, `in_session` markers, `wrap`. Run `rgraph show <id>` or `rgraph scope <qid>` if you need full details on a specific Work, Claim, or Decision.
+   - **Valid JSON with `session != null`:** read `focus[0]`, `milestones`, `key_claims`, `refuted_claims`, `recent_decisions`, `in_session` markers, `wrap` (and `ref` paths attached to `focus[0]` works). Run `rgraph brief <qid>` or `rgraph show <id>` when STEP 2 lacks failure evidence or STEP 3 needs full rationale/source details.
    - **Valid JSON with `session: null`:** research mode is off — still build the storyboard from `roots`/`milestones`/`key_claims`, conversation context, and code, with a tiny footer noting research mode is off.
    - **Non-JSON CLI error** (e.g. multiple `graph.jsonl` files found, parse error, or no `graph.jsonl` yet): report the exact condition cleanly in a compact footer (do NOT mislabel a broken/ambiguous graph as "research mode off"), and if multiple graphs exist ask or use the current conversation + repo code.
 2. **Verify the real pipeline I/O, core mechanism, and current bug/bottleneck directly from the current conversation context and actual project code/configs/logs.** Never guess how a module works or invent missing steps, numbers, or resolved fixes.
@@ -63,11 +64,12 @@ Write for **one clear baseline reader**, regardless of research domain:
 - Internal class names, function names, raw file paths, or kebab-case graph IDs in headlines or explanations *(record `id` is allowed ONLY as a tiny muted monospace footer tag on a card so the reader can trace back via `rgraph show <id>`)*
 - Complex function-curve plots, 3D perspective vector decompositions, or dense walls of text
 
-**Mandatory Translation Pattern (Symbol → Concrete Action):**
-Translate algorithmic mechanisms into **"무엇을 골라서 → 어떤 조건일 때 → 어떻게 움직이는가"**, or (for probabilistic / evaluation procedures) a plain 1-line definition or tiny concrete input→output example:
-- *"이동 평균 기반 이상치 절단 필터"* → **"갑자기 튀는 측정값만 골라내어 평균이 흔들리지 않게 막기"**
-- *"엔트로피 임계 기반 조건부 라우팅"* → **"작은 모델이 헷갈리는 입력만 큰 모델로 넘기기"**
-- *"직교 투영으로 기존 표현 보존"* → **"이미 맞춰둔 기존 출력은 유지하고, 방해되는 방향만 깎아내기"**
+**Mandatory Translation Pattern (Symbol → Concrete Action; No Naked Metaphors):**
+- **No Naked Metaphors:** 별명·은유를 쓰면 같은 문장 안에 실제 물리적·구현 조작(예: 값을 0으로 덮기 / 항목 삭제 / 점수에 벌점)을 반드시 붙인다. 금지 대상은 수식 기호와 하이퍼파라미터 수치 나열이지, *"사람이 미리 정한 기준값이 있다"*처럼 선택 주체를 밝히는 설명이 아니다.
+- Translate algorithmic mechanisms into concrete actions with **(무엇을 · 언제 · 누가 정함)**, or (for probabilistic / evaluation procedures) a plain 1-line definition or tiny concrete input→output example:
+  - *"이동 평균 기반 이상치 절단 필터"* → **"최근 평균에서 크게 벗어난 측정값은 합산에서 제외한다 (무엇을: 기준 밖 값을 평균 계산에서 뺌 · 언제: 매 배치 집계 전 · 누가 정함: 허용 폭은 사람이 미리 설정)"**
+  - *"엔트로피 임계 기반 조건부 라우팅"* → **"작은 모델이 헷갈리는 입력만 큰 모델로 다시 보낸다 (무엇을: 확신 점수가 기준 아래인 입력만 큰 모델에 재입력 · 언제: 추론할 때마다 · 누가 정함: 기준값은 사람이 미리 설정)"**
+  - *"우선순위 가중 재정렬"* → **"긴급 표시가 붙은 요청만 대기열 맨 앞으로 옮긴다 (무엇을: 긴급 태그 항목을 선두로 재배치 · 언제: 새 요청이 들어올 때마다 · 누가 정함: 긴급 기준은 운영 정책으로 미리 지정)"**
 
 ## Rule 4 — Fixed 4-Act Storyboard Structure (Cognitive Order Fixed)
 
@@ -82,16 +84,17 @@ Always arrange the storyboard in these 4 acts in order (adapt section titles nat
    - Goal: within 3 seconds the reader sees *"어디까지가 기존에 있던 도구·단계이고, 정확히 어디가 우리가 새로 넣은 아이디어인가?"*
 
 2. **STEP 2 — 기존 방식을 그냥 쓰면 왜 망하는가? (문제 정의 / Why)**
-   - **Before** presenting our solution, show **up to 2–3 representative failure modes** actually observed in this project (`outcomes`, `weakened`/`refuted` claims, logs) side by side. If citing general background motivation not yet measured here, label it `배경 지식`.
+   - **Before** presenting our solution, show **1–2 representative failure modes** actually observed in this project (`outcomes`, `refuted_claims`, `weakened` claims, logs) side by side. If citing general background motivation not yet measured here, label it `배경 지식`.
    - Each card has: **1 ultra-simple 2D schematic/cross-section SVG + at most 2 concise sentences**.
    - **Single Running Example Rule:** choose **ONE concrete, familiar everyday example** fitting the project's domain (e.g. 테이블 위의 컵, 신호등 앞 교차로, 우체국 분류대 등) and **reuse that exact same example in EVERY SVG across STEP 2 and STEP 3** so before/after is unmistakable.
 
 3. **STEP 3 — 우리의 해결책: 핵심 동작 규칙 (메커니즘 / How)**
-   - Break the actual method into **1–4 independent action-rule cards** (2×2 grid when 2–4; if still an evaluation/diagnosis project without a custom method yet, state the current hypothesis / planned intervention honestly as `가설` or `검증 예정`).
-   - Each card has strictly 3 parts:
+   - Break the actual method into **1–3 independent action-rule cards** (add a 4th only if an extra causal step is genuinely distinct; if still an evaluation/diagnosis project without a custom method yet, state the current hypothesis / planned intervention honestly as `가설` or `검증 예정`).
+   - Each card has strictly 4 tight parts:
      1. **[행동 중심 제목 + 우측 짧은 효과 태그]**
      2. **[초단순 2D 도식/단면도 SVG — STEP 2와 동일한 예시 재사용]**
-     3. **[원리 설명 2문장 이내 (핵심 어구만 굵게)]** *(optional tiny muted mono `id` footer tag for traceability)*
+     3. **[원리 설명 2문장 이내 (핵심 어구만 굵게; 별명·은유에는 실제 조작을 인라인 병기)]**
+     4. **[1줄 동작 명세: `무엇을:` … · `언제:` … · `누가 정함:` … (각 8단어 이내; 해당 없으면 생략, 미확인이면 `미확인`; 선택적으로 하단에 아주 작은 mono `id` 태그)]**
    - End STEP 3 with a full-width **`한 줄 요약:` strip** compressing the approach into ONE plain everyday sentence.
 
 4. **STEP 4 — 현재 상황과 병목 진단 (지금 어디고 무엇이 문제인가? / Now)**
@@ -108,6 +111,7 @@ Keep every color's meaning 100% consistent across all boxes, badges, arrows, and
 - **`--accent` (강조색):** 우리 핵심 아이디어 / 수정·교정 동작
 - **`--warning` (주황):** 미관측·불확실 영역 / 현재 이슈·주의 사항
 
+- **Do not rely on hue alone (light/dark safe):** distinguish ordinary flow (`--info`: dashed/outline stroke) from our core intervention (`--accent`: solid fill + explicit label), and render badge text in `--foreground` so labels stay legible across light and dark themes.
 - **In T3 inline HTML:** use ONLY T3 theme CSS variables (`--foreground`, `--muted`, `--muted-foreground`, `--card`, `--secondary`, `--border`, `--accent`, `--accent-surface`, `--destructive`, `--destructive-surface`, `--warning`, `--warning-surface`, `--success`, `--info`, `--radius`, `--font-sans`, `--font-mono`). Do NOT hardcode hex colors or reference nonexistent `--success-surface` (for green tint cards, use `--card` + `--success` border or `color-mix(in srgb, var(--success) 12%, transparent)`).
 - **In standalone exported `.svg` / `.png` files** (where T3 CSS variables are not injected): define an explicit `:root` fallback palette or `var(--success, #16a34a)` fallbacks inside the exported file so colors render identically outside T3.
 
@@ -122,9 +126,9 @@ Keep every color's meaning 100% consistent across all boxes, badges, arrows, and
   - Leave `html`, `body`, and the outermost wrapper with **no background color, no outer card/border, no banner title, no side padding**.
   - Never use `vh` units or `height: 100%` on `html` or `body`. Let content set the height.
   - Responsive fluid layout: 2–3 column grid at desktop width (`728px`), stacking cleanly to 1 column on mobile (`~360px`) without horizontal overflow.
-  - Keep total desktop height crisp and scannable within **`~1200–1600px`** (strictly under `html_render`'s `2000px` cap).
+  - Keep normal desktop height crisp and scannable around **`~1350px`** (strictly under `1600px` — if `contentHeight` exceeds `1600px`, reduce card count or tighten prose rather than shrinking fonts below legibility; hard `html_render` cap `2000px`).
 - **Mandatory Visual Self-Inspection Loop (max 2–3 fix iterations):**
-  1. Call `html_preview(width=728)` and **visually inspect the returned PNG screenshot directly with your image-reading tool** (checking for overlapping SVG text, clipped labels, cramped arrows, or contrast glitches), AND run one quick text scan to confirm no banned equations/hyperparameters/raw IDs leaked into prose.
+  1. Call `html_preview(width=728)` and **visually inspect the returned PNG screenshot directly with your image-reading tool** (checking for overlapping SVG text, clipped labels, cramped arrows, or contrast glitches), AND run one quick text scan to confirm no banned equations/hyperparameters/raw IDs leaked into prose and every metaphor/nickname is paired with its concrete physical operation.
   2. Call `html_preview(width=390)` once to confirm mobile layout stacks cleanly without horizontal overflow or awkward Korean line breaks.
   3. Fix any visual or term flaw and re-verify (at most 2–3 passes total), then call `html_render` using the verified desktop `contentHeight`.
 - **After `html_render`:** do **not** repeat or summarize the storyboard contents in chat prose. Leave only 1–2 short lines checking whether anything needs deeper explanation or suggesting the next step.

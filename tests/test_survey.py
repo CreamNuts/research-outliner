@@ -1,3 +1,5 @@
+import datetime
+import json
 import re
 import shutil
 import unittest
@@ -7,6 +9,14 @@ from util import FIXTURES, ProjectCase
 
 class SurveyTest(ProjectCase):
     def test_it_lists_graphs_sources_and_past_conversations(self):
+        recent = (datetime.date.today() - datetime.timedelta(days=1)).isoformat()
+        gpath = self.project / "research" / "graph.jsonl"
+        recs = [json.loads(line) for line in gpath.read_text().splitlines() if line.strip()]
+        for rec in recs[1:]:
+            if rec.get("id") == "fetch-more-stations":
+                rec["at"] = recent
+        gpath.write_text("\n".join(json.dumps(r, ensure_ascii=False) for r in recs) + "\n")
+
         logs = self.project / "research" / "logs"
         logs.mkdir()
         (logs / "run-1.md").write_text("# run 1\n")

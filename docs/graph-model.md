@@ -82,10 +82,10 @@ A research graph fails if it turns into a verbose log dump. The agent rules (`rg
 
 ## 5. Grounded Visual Layer (`research-where` & `research-explain`)
 
-Both visual skills start from the deterministic JSON snapshot produced by `rgraph where --json --compact` (capped at `11 KB`) and layer live conversation context on top with strict grounding rules:
+Both visual skills start from the deterministic JSON snapshot produced by `rgraph where --json --compact` (capped at `9 KB`) and layer live conversation context on top with strict grounding rules:
 
-- **`research-where` (Session Compass):** Answers *"Where does this session sit in the project right now, and what gate is next?"* in a single ~750px screen without scrolling (Hero + Milestone Stepper → Focus & Sibling Branch Map → Grounded KPI Strip → Next Gate / Open Loops). Every KPI value must be copied verbatim from a recorded `outcome` or `key_claims` count — never fabricated or derived from unrecorded chat — and live unrecorded work is explicitly badged.
-- **`research-explain` (4-Act Method & Bottleneck Storyboard):** Answers *"How does our method actually work, and what is currently blocking it?"* for an adjacent-field peer. Bans LaTeX equations, Greek hyperparameters, and internal symbols in prose; translates mechanisms into concrete action language across four fixed acts (1. Existing pipeline I/O → 2. Why naive baselines fail → 3. Core mechanism rules with a single running 2D example → 4. Method verdict vs. current bottleneck `Current → Verified/Fix`).
+- **`research-where` (Session Compass):** Answers *"Where does this session sit in the project right now, and what gate is next?"* in a single ~750px screen without scrolling (Hero + Milestone Stepper → Focus & Sibling Branch Map → Grounded KPI Strip → Next Gate / Open Loops). Every KPI value must be copied verbatim from a recorded `outcome` or `key_claims` count — never from a `planned` target, truncated string, or unrecorded chat — and live unrecorded work is explicitly badged.
+- **`research-explain` (4-Act Method & Bottleneck Storyboard):** Answers *"How does our method actually work, and what is currently blocking it?"* for an adjacent-field peer. Bans LaTeX equations, Greek hyperparameters, internal symbols, and naked metaphors without concrete physical operations; translates mechanisms into concrete action language (`what`, `when`, `who sets it`) across four fixed acts (1. Existing pipeline I/O → 2. Why naive baselines fail → 3. Core mechanism rules with a single running 2D example → 4. Method verdict vs. current bottleneck `Current → Verified/Fix`).
 
 ---
 

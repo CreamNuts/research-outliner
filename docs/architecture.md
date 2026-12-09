@@ -151,8 +151,8 @@ Long-running research projects accumulate hundreds of records. Every view render
 | `rgraph on <q>` / `rgraph brief [q]` | `ON_SCOPE_BUDGET` | `6,144 B` | Same balanced branch renderer as `scope` (`on --no-rules <q>` switches persistent focus and prints only scope + peers without repeating rules/outline; `brief` is pure read-only with zero session side effects) |
 | `rgraph scope <q>` | `SCOPE_BUDGET` | `10,240 B` | Balanced section caps (`running` ≤ 6 sorted by latest activity, `claims` ≤ 8, `decisions` guaranteed `keep = 2`, `refuted` dead-ends ≤ 5, newest `ref` paths ≤ 5 with omitted counts, open-subtree `running`/`pending` rollup on parent questions) and 3-pass shrink in `fit()` so rows never split mid-sentence; `--full` removes all caps (including all distinct `ref` paths) |
 | Lifecycle hook injection | `HOOK_BUDGET` | `9,000 B` | Uses compact rules (`rules_compact.md`, single `CLI=` binding, ~1.8 KB expanded) so ~7 KB remains for real context; caps `changes` at `2,400 B` and enforces a strict final `<= 9,000 B` clamp; weights primary active focus `scope` and skips secondary scopes `< 1,200 B` to avoid truncated stubs |
-| `rgraph where --json --compact` | `WHERE_COMPACT_BUDGET` | `11,000 B` | Compact schema for visual skills (`focus` capped at 2 cards, progressive trimming with `omitted` telemetry) |
-| `rgraph where --json` | `WHERE_JSON_BUDGET` | `20,000 B` | Full JSON compass with progressive trimming when oversized |
+| `rgraph where --json --compact` | `WHERE_COMPACT_BUDGET` | `9,000 B` | Compact projection for visual skills (`focus` capped at 1 card, slimmed ancestor/root stubs, `ref` preserved, status-balanced milestones floor, newest/`in_session`-first active works, value-ordered trim ladder with provable byte cap and derived `*_omitted` counts) |
+| `rgraph where --json` | `WHERE_JSON_BUDGET` | `20,000 B` | Full JSON compass (`focus` up to 2 cards) with the same value-ordered trim ladder and provable byte cap when oversized |
 
 ---
 

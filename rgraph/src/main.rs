@@ -100,7 +100,7 @@ const SPECS: [Spec; 18] = [
     spec("show", &[("ids", Nargs::Some)], &["--full"], &[], "usage: rgraph show [-h] [--graph GRAPH] [--full] ids [ids ...]\n",
          "  ids\n", "  --full         body/detail 전문 포함\n"),
     spec("where", &[], &["--json", "--compact"], &[], "usage: rgraph where [-h] [--graph GRAPH] [--json] [--compact]\n",
-         "", "  --json         JSON으로 출력 (research-where·research-explain 스킬용)\n  --compact      --json과 함께 사용: 중복 제거 + 11 KB 하드 상한\n"),
+         "", "  --json         JSON으로 출력 (research-where·research-explain 스킬용)\n  --compact      --json과 함께 사용: 중복 제거 + 9 KB 하드 상한\n"),
     spec("brief", &[("question", Nargs::Any)], &[], &[], "usage: rgraph brief [-h] [--graph GRAPH] [question ...]\n",
          "  question       선택: 특정 질문 id 또는 키워드\n", ""),
     spec("add", &[("kind", Nargs::One), ("id", Nargs::One)], &[], RECORD_OPTS,

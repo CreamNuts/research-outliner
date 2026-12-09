@@ -1,14 +1,3 @@
-//! `rgraph where [--json]`: the current session's compass in the project graph.
-//!
-//! Used directly by the user/agent or as the structured input for `research-where` and
-//! `research-explain`. Also provides `session_focus`, the single source of truth shared with
-//! `hooks.rs` for determining a conversation's active focus and touched branches.
-//!
-//! Focus follows the conversation's real timeline (`on` + `write` newest-first), filtering out
-//! pure ancestor rollup `position` writes so wrapping up a deep branch never hijacks `focus[0]`
-//! to the root. Detailed `focus[]` cards are capped to at most 2 and the serialized JSON obeys
-//! `WHERE_JSON_BUDGET` so long-running multi-day threads never overflow tool output limits.
-
 use crate::base;
 use crate::conv::Key;
 use crate::graph::{Graph, Outcome, Record, KINDS};
@@ -16,49 +5,44 @@ use crate::sessions::{self, Session};
 use crate::text::{cut, first_sentence, label, size};
 use indexmap::IndexSet;
 use serde_json::{json, Map, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet, VecDeque};
 
 const WHERE_JSON_BUDGET: usize = 20_000;
-const WHERE_COMPACT_BUDGET: usize = 11_000;
+const WHERE_COMPACT_BUDGET: usize = 9_000;
 const OTHER_SESSION_ACTIVE_HOURS: f64 = 48.0;
 const FOCUS_DETAIL_CAP: usize = 2;
 const MILESTONE_DONE_CAP: usize = 4;
 const MILESTONE_RUNNING_CAP: usize = 4;
 const MILESTONE_PLANNED_CAP: usize = 4;
+const COMPACT_MILESTONE_DONE_CAP: usize = 3;
+const COMPACT_MILESTONE_RUNNING_CAP: usize = 3;
+const COMPACT_MILESTONE_PLANNED_CAP: usize = 2;
+const MILESTONE_FLOOR_DONE: usize = 1;
+const MILESTONE_FLOOR_RUNNING: usize = 2;
+const MILESTONE_FLOOR_PLANNED: usize = 1;
 const FOCUS_WORK_CAP: usize = 4;
 const FOCUS_OUTCOME_CAP: usize = 3;
 const KEY_CLAIMS_CAP: usize = 8;
+const COMPACT_KEY_CLAIMS_CAP: usize = 4;
+const REFUTED_CLAIMS_CAP: usize = 2;
+const RECENT_DECISIONS_CAP: usize = 2;
 const PENDING_CAP: usize = 8;
 const ROOT_CHILDREN_CAP: usize = 8;
 const SIBLINGS_CAP: usize = 6;
 const SESSION_WRITES_CAP: usize = 8;
+const OTHER_SESSIONS_CAP: usize = 6;
 
-/// Unified focus/touch summary for one conversation, shared by `where` and `hooks`.
 pub struct Focus {
-    /// Active focus questions (newest real activity first). Open questions only, except when the
-    /// very latest event was an explicit `on <non-open-q>`.
     pub active: Vec<String>,
-    /// All non-rollup questions touched via `on` or `write` (newest first), including closed ones.
-    /// Used for `hooks::changes`, `overlap`, `wrap`, `touched_questions`, and `browsed` exclusion.
     pub touched: Vec<String>,
-    /// Every question touched including pure ancestor rollups (for `browsed` exclusion).
     pub all_homes: HashSet<String>,
 }
 
-/// Computes a conversation's focus and touched branches from its chronological event log.
-///
-/// Rules:
-/// 1. Walk `on` (with a question/record target, normalized via `g.home`) and `write` events from
-///    newest to oldest, keeping each question at its most recent touch.
-/// 2. Pure ancestor rollups — a Question that was ONLY ever touched as itself (`r.kind == "Question"`)
-///    and has a strict descendant in the touched set — are dropped from `touched`/`active` so
-///    wrap-up `position` rollups to parent/root never hijack `focus[0]` or notification scope.
-///    Writing a direct Work/Claim/Decision under the root or explicitly calling `on <root>` is
-///    NOT a rollup and stays at the front.
-/// 3. `active` keeps `open` questions from `touched` (plus an explicitly `on`-targeted non-open
-///    question when it is the very newest touch).
+fn is_ancestor_rollup_write(g: &Graph, r: &Record, home: &str, all_homes: &HashSet<String>) -> bool {
+    r.kind == "Question" && g.descendants(home).iter().any(|d| all_homes.contains(d))
+}
+
 pub fn session_focus(g: &Graph, s: &Session) -> Focus {
-    // Pass 1: collect every home question touched in this session (needed to detect ancestor rollups).
     let mut all_homes: HashSet<String> = HashSet::new();
     for e in &s.events {
         match e.e.as_str() {
@@ -78,9 +62,6 @@ pub fn session_focus(g: &Graph, s: &Session) -> Focus {
         }
     }
 
-    // Pass 2: walk newest-first; skip individual self-Question writes on any strict ancestor of
-    // another touched question (wrap-up `position` rollups), while keeping real non-Question writes
-    // and explicit `on` events at their exact chronological position.
     let mut touched: Vec<String> = Vec::new();
     let mut seen: HashSet<String> = HashSet::new();
     let mut latest_explicit_on: Option<String> = None;
@@ -92,9 +73,8 @@ pub fn session_focus(g: &Graph, s: &Session) -> Focus {
                 for id in e.ids.iter().rev().filter(|i| !i.is_empty()) {
                     let Some(r) = g.get(id) else { continue };
                     let Some(h) = g.home(&r.id) else { continue };
-                    let is_self_q = r.kind == "Question" && r.id == h;
-                    if is_self_q && g.descendants(h).iter().any(|d| all_homes.contains(d)) {
-                        continue; // ancestor wrap-up rollup: do not bump above child work
+                    if is_ancestor_rollup_write(g, r, h, &all_homes) {
+                        continue;
                     }
                     if !first_real_event {
                         first_real_event = true;
@@ -143,23 +123,39 @@ fn browsed_questions(g: &Graph, s: &Session, focus: &Focus) -> Vec<String> {
     out.into_iter().collect()
 }
 
-/// Whether `r`'s home question (and its ancestor chain) is active (`open`).
 fn in_open_branch(g: &Graph, r: &Record) -> bool {
     let Some(home) = r.under.as_deref() else { return r.kind == "Question" && r.status == "open" };
     let path = g.ancestors(home);
     !path.is_empty() && path.iter().all(|q| q.status == "open")
 }
 
-/// Question ids belonging to one focus scope: `qid` plus its `open` descendants.
-fn focus_scope_questions(g: &Graph, qid: &str) -> HashSet<String> {
+fn open_subtree_questions(g: &Graph, qid: &str) -> HashSet<String> {
     let mut allowed = HashSet::new();
     allowed.insert(qid.to_string());
-    for d in g.descendants(qid) {
-        if g.get(&d).is_some_and(|q| q.status == "open") {
-            allowed.insert(d);
+    let mut queue = VecDeque::from([qid.to_string()]);
+    while let Some(cur) = queue.pop_front() {
+        for child in g.children(&cur) {
+            if child.status == "open" && allowed.insert(child.id.clone()) {
+                queue.push_back(child.id.clone());
+            }
         }
     }
     allowed
+}
+
+fn select_active_works<'a>(
+    iter: impl Iterator<Item = &'a Record>,
+    cap: usize,
+    written: &HashSet<&str>,
+) -> Vec<&'a Record> {
+    let mut list: Vec<&Record> = iter.collect();
+    list.sort_by(|a, b| {
+        (written.contains(b.id.as_str()), b.latest_date(), b.line)
+            .cmp(&(written.contains(a.id.as_str()), a.latest_date(), a.line))
+    });
+    list.truncate(cap);
+    list.sort_by(|a, b| (a.at.as_str(), a.line).cmp(&(b.at.as_str(), b.line)));
+    list
 }
 
 fn q_brief(g: &Graph, q: &Record) -> Value {
@@ -174,13 +170,29 @@ fn q_brief(g: &Graph, q: &Record) -> Value {
     })
 }
 
-/// Compact sibling / child summary used in grids (`roots[].children`, `focus[].siblings`).
-fn q_compact(g: &Graph, q: &Record, written: &HashSet<&str>) -> Value {
+fn q_stub(g: &Graph, q: &Record, written: Option<&HashSet<&str>>) -> Value {
+    let mut m = Map::new();
+    m.insert("id".into(), json!(q.id));
+    m.insert("title".into(), json!(q.title));
+    if q.title.is_none() {
+        m.insert("text".into(), json!(cut(&q.text, 80)));
+    }
+    m.insert("status".into(), json!(q.status));
+    m.insert("stale".into(), json!(g.stale_date(q)));
+    if written.is_some_and(|w| w.contains(q.id.as_str())) {
+        m.insert("in_session".into(), json!(true));
+    }
+    Value::Object(m)
+}
+
+fn q_compact(g: &Graph, q: &Record, written: &HashSet<&str>, slim_text: bool) -> Value {
     let pos = q.position().map(|p| json!({"at": p.at, "text": first_sentence(&p.text, 100)}));
     let mut m = Map::new();
     m.insert("id".into(), json!(q.id));
     m.insert("title".into(), json!(q.title));
-    m.insert("text".into(), json!(cut(&q.text, 100)));
+    if !slim_text || q.title.is_none() || pos.is_none() {
+        m.insert("text".into(), json!(cut(&q.text, if slim_text { 80 } else { 100 })));
+    }
     m.insert("status".into(), json!(q.status));
     m.insert("position".into(), json!(pos));
     m.insert("stale".into(), json!(g.stale_date(q)));
@@ -210,23 +222,35 @@ fn outcome_brief(o: &Outcome) -> Value {
     Value::Object(m)
 }
 
-/// Detailed Work object used ONLY inside `focus[]` (bounded text & outcomes, no duplicate `latest_outcome`).
-fn work_brief(g: &Graph, r: &Record, outcome_cap: usize, written: &HashSet<&str>) -> Value {
+fn work_brief(
+    g: &Graph,
+    r: &Record,
+    outcome_cap: usize,
+    written: &HashSet<&str>,
+    compact: bool,
+    is_done: bool,
+) -> Value {
     let tail_start = r.outcomes.len().saturating_sub(outcome_cap);
     let outcomes: Vec<Value> = r.outcomes[tail_start..].iter().map(outcome_brief).collect();
-    let under_title = r.under.as_deref().and_then(|u| g.get(u)).and_then(|q| q.title.clone());
     let refs: Vec<&str> = r.refs.iter().take(3).map(String::as_str).collect();
     let mut m = Map::new();
     m.insert("id".into(), json!(r.id));
     m.insert("title".into(), json!(r.title));
-    m.insert("text".into(), json!(cut(&r.text, 140)));
+    if !(compact && is_done && r.title.is_some()) {
+        m.insert("text".into(), json!(cut(&r.text, 140)));
+    }
     m.insert("status".into(), json!(r.status));
-    m.insert("at".into(), json!(r.at));
+    if !compact {
+        let under_title = r.under.as_deref().and_then(|u| g.get(u)).and_then(|q| q.title.clone());
+        m.insert("at".into(), json!(r.at));
+        m.insert("under".into(), json!(r.under));
+        m.insert("under_title".into(), json!(under_title));
+    }
     m.insert("latest_date".into(), json!(r.latest_date()));
-    m.insert("under".into(), json!(r.under));
-    m.insert("under_title".into(), json!(under_title));
-    m.insert("need".into(), json!(r.need.as_deref().map(|s| cut(s, 120))));
-    m.insert("expect".into(), json!(r.expect.as_deref().map(|s| cut(s, 120))));
+    if !(compact && is_done) {
+        m.insert("need".into(), json!(r.need.as_deref().map(|s| cut(s, 120))));
+        m.insert("expect".into(), json!(r.expect.as_deref().map(|s| cut(s, 120))));
+    }
     m.insert("ref".into(), json!(refs));
     m.insert("outcomes".into(), Value::Array(outcomes));
     m.insert("outcome_count".into(), json!(r.outcomes.len()));
@@ -236,22 +260,41 @@ fn work_brief(g: &Graph, r: &Record, outcome_cap: usize, written: &HashSet<&str>
     Value::Object(m)
 }
 
-/// Compact milestone node for the horizontal stepper (no nested outcomes/bears/shows).
-fn milestone_brief(g: &Graph, r: &Record, written: &HashSet<&str>) -> Value {
+fn milestone_brief(
+    g: &Graph,
+    r: &Record,
+    written: &HashSet<&str>,
+    compact: bool,
+    primary_focus: Option<&str>,
+) -> Value {
     let under_title = r.under.as_deref().and_then(|u| g.get(u)).and_then(|q| q.title.clone());
+    let summary_limit = if compact { 80 } else { 120 };
+    let fmt = |s: &str| if compact { first_sentence(s, summary_limit) } else { cut(s, summary_limit) };
     let summary = r
         .outcomes
         .last()
-        .map(|o| cut(&o.text, 120))
-        .or_else(|| r.need.as_deref().filter(|s| !s.is_empty()).map(|s| cut(s, 120)))
-        .unwrap_or_else(|| cut(&r.text, 120));
+        .map(|o| fmt(&o.text))
+        .or_else(|| r.need.as_deref().filter(|s| !s.is_empty()).map(fmt))
+        .unwrap_or_else(|| fmt(&r.text));
+    let same_focus = primary_focus.is_some() && r.under.as_deref() == primary_focus;
+
     let mut m = Map::new();
     m.insert("id".into(), json!(r.id));
     m.insert("title".into(), json!(r.title));
     m.insert("status".into(), json!(r.status));
-    m.insert("latest_date".into(), json!(r.latest_date()));
-    m.insert("under".into(), json!(r.under));
-    m.insert("under_title".into(), json!(under_title));
+    if !(compact && primary_focus.is_some()) {
+        m.insert("latest_date".into(), json!(r.latest_date()));
+    }
+    if !compact {
+        m.insert("under".into(), json!(r.under));
+        m.insert("under_title".into(), json!(under_title));
+    } else if !same_focus {
+        if let Some(ut) = under_title {
+            m.insert("under_title".into(), json!(ut));
+        } else {
+            m.insert("under".into(), json!(r.under));
+        }
+    }
     m.insert("summary".into(), json!(summary));
     if written.contains(r.id.as_str()) {
         m.insert("in_session".into(), json!(true));
@@ -259,19 +302,48 @@ fn milestone_brief(g: &Graph, r: &Record, written: &HashSet<&str>) -> Value {
     Value::Object(m)
 }
 
-fn claim_brief(g: &Graph, c: &Record, written: &HashSet<&str>) -> Value {
+fn claim_brief(
+    g: &Graph,
+    c: &Record,
+    written: &HashSet<&str>,
+    compact: bool,
+    primary_focus: Option<&str>,
+) -> Value {
     let (sup, wk) = g.supports_weakens(&c.id);
-    let under_title = c.under.as_deref().and_then(|u| g.get(u)).and_then(|q| q.title.clone());
+    let same_focus = compact && primary_focus.is_some() && c.under.as_deref() == primary_focus;
     let mut m = Map::new();
     m.insert("id".into(), json!(c.id));
     m.insert("title".into(), json!(c.title));
-    m.insert("text".into(), json!(cut(&c.text, 140)));
+    m.insert("text".into(), json!(cut(&c.text, if compact { 120 } else { 140 })));
     m.insert("status".into(), json!(c.status));
     m.insert("at".into(), json!(c.at));
-    m.insert("under".into(), json!(c.under));
-    m.insert("under_title".into(), json!(under_title));
+    if !same_focus {
+        let under_title = c.under.as_deref().and_then(|u| g.get(u)).and_then(|q| q.title.clone());
+        m.insert("under".into(), json!(c.under));
+        m.insert("under_title".into(), json!(under_title));
+    }
     m.insert("supports".into(), json!(sup));
     m.insert("weakens".into(), json!(wk));
+    if written.contains(c.id.as_str()) {
+        m.insert("in_session".into(), json!(true));
+    }
+    Value::Object(m)
+}
+
+fn refuted_claim_brief(
+    c: &Record,
+    written: &HashSet<&str>,
+    compact: bool,
+    primary_focus: Option<&str>,
+) -> Value {
+    let mut m = Map::new();
+    m.insert("id".into(), json!(c.id));
+    m.insert("title".into(), json!(c.title));
+    m.insert("text".into(), json!(cut(&c.text, if compact { 100 } else { 140 })));
+    m.insert("at".into(), json!(c.at));
+    if !compact || c.under.as_deref() != primary_focus {
+        m.insert("under".into(), json!(c.under));
+    }
     if written.contains(c.id.as_str()) {
         m.insert("in_session".into(), json!(true));
     }
@@ -290,6 +362,24 @@ fn decision_brief(d: &Record) -> Value {
     })
 }
 
+fn made_decision_brief(d: &Record, compact: bool, primary_focus: Option<&str>) -> Value {
+    let limit = if compact { 90 } else { 140 };
+    let mut m = Map::new();
+    m.insert("id".into(), json!(d.id));
+    m.insert("title".into(), json!(d.title));
+    if !compact || d.title.is_none() {
+        m.insert("text".into(), json!(cut(&d.text, limit)));
+    }
+    if let Some(why) = d.why.as_deref().filter(|s| !s.is_empty()) {
+        m.insert("why".into(), json!(cut(why, limit)));
+    }
+    m.insert("at".into(), json!(d.at));
+    if !compact || d.under.as_deref() != primary_focus {
+        m.insert("under".into(), json!(d.under));
+    }
+    Value::Object(m)
+}
+
 fn sort_questions_open_recent<'a>(list: &mut Vec<&'a Record>) {
     list.sort_by(|a, b| {
         (a.status != "open", std::cmp::Reverse(a.latest_date()), a.line)
@@ -297,58 +387,119 @@ fn sort_questions_open_recent<'a>(list: &mut Vec<&'a Record>) {
     });
 }
 
-fn branch_detail(g: &Graph, qid: &str, primary: bool, compact: bool, written: &HashSet<&str>) -> Value {
-    let work_cap = if primary { if compact { 3 } else { FOCUS_WORK_CAP } } else { 2 };
-    let outcome_cap = if primary { if compact { 2 } else { FOCUS_OUTCOME_CAP } } else { 1 };
+struct BranchDetailResult {
+    value: Value,
+    siblings_total: usize,
+    children_total: usize,
+    pending_total: usize,
+    path_total: usize,
+    pending_ids: HashSet<String>,
+}
+
+fn branch_detail(
+    g: &Graph,
+    qid: &str,
+    primary: bool,
+    compact: bool,
+    written: &HashSet<&str>,
+) -> BranchDetailResult {
+    let running_cap = if primary { if compact { 2 } else { FOCUS_WORK_CAP } } else { 2 };
+    let planned_cap = if primary { if compact { 2 } else { FOCUS_WORK_CAP } } else { 2 };
+    let done_cap = if primary { if compact { 2 } else { FOCUS_WORK_CAP } } else { 2 };
+    let active_outcome_cap = if primary { if compact { 2 } else { FOCUS_OUTCOME_CAP } } else { 1 };
+    let done_outcome_cap = if primary { if compact { 1 } else { FOCUS_OUTCOME_CAP } } else { 1 };
     let claim_cap = if compact && primary { 0 } else if primary { 6 } else { 3 };
     let sib_cap = if primary { if compact { 4 } else { SIBLINGS_CAP } } else { 0 };
 
-    let path: Vec<Value> = g.ancestors(qid).into_iter().map(|q| q_brief(g, q)).collect();
+    let anc = g.ancestors(qid);
+    let path_total = anc.len();
+    let path: Vec<Value> = anc
+        .iter()
+        .enumerate()
+        .map(|(idx, q)| {
+            if compact && idx + 1 < path_total {
+                q_stub(g, q, None)
+            } else {
+                q_brief(g, q)
+            }
+        })
+        .collect();
+
     let mut sib_recs = g.siblings(qid);
     sort_questions_open_recent(&mut sib_recs);
-    let siblings_omitted = sib_recs.len().saturating_sub(sib_cap);
-    let siblings: Vec<Value> = sib_recs.into_iter().take(sib_cap).map(|q| q_compact(g, q, written)).collect();
+    let siblings_total = sib_recs.len();
+    let siblings_omitted = siblings_total.saturating_sub(sib_cap);
+    let siblings: Vec<Value> = sib_recs
+        .into_iter()
+        .take(sib_cap)
+        .map(|q| q_compact(g, q, written, compact))
+        .collect();
 
     let mut child_recs = g.children(qid);
     sort_questions_open_recent(&mut child_recs);
+    let children_total = child_recs.len();
     let child_cap = if compact { 4 } else { ROOT_CHILDREN_CAP };
-    let children_omitted = child_recs.len().saturating_sub(child_cap);
-    let children: Vec<Value> = child_recs.into_iter().take(child_cap).map(|c| q_compact(g, c, written)).collect();
+    let children_omitted = children_total.saturating_sub(child_cap);
+    let children: Vec<Value> = child_recs
+        .into_iter()
+        .take(child_cap)
+        .map(|c| {
+            if compact {
+                q_stub(g, c, Some(written))
+            } else {
+                q_compact(g, c, written, false)
+            }
+        })
+        .collect();
 
     let rs = g.under(qid);
-    let running: Vec<Value> = rs
-        .iter()
-        .filter(|r| r.kind == "Work" && r.status == "running")
-        .take(work_cap)
-        .map(|r| work_brief(g, r, outcome_cap, written))
-        .collect();
-    let planned: Vec<Value> = rs
-        .iter()
-        .filter(|r| r.kind == "Work" && r.status == "planned")
-        .take(work_cap)
-        .map(|r| work_brief(g, r, outcome_cap, written))
-        .collect();
+    let running: Vec<Value> = select_active_works(
+        rs.iter().copied().filter(|r| r.kind == "Work" && r.status == "running"),
+        running_cap,
+        written,
+    )
+    .into_iter()
+    .map(|r| work_brief(g, r, active_outcome_cap, written, compact, false))
+    .collect();
+
+    let planned: Vec<Value> = select_active_works(
+        rs.iter().copied().filter(|r| r.kind == "Work" && r.status == "planned"),
+        planned_cap,
+        written,
+    )
+    .into_iter()
+    .map(|r| work_brief(g, r, active_outcome_cap, written, compact, false))
+    .collect();
+
     let mut recent_done: Vec<&Record> = rs
         .iter()
         .copied()
         .filter(|r| r.kind == "Work" && r.status == "done" && !r.outcomes.is_empty())
         .collect();
     recent_done.sort_by(|a, b| (b.latest_date(), b.line).cmp(&(a.latest_date(), a.line)));
-    recent_done.truncate(work_cap);
-    recent_done.reverse(); // chronological oldest -> newest, aligned with `milestones`
-    let recent_done: Vec<Value> = recent_done.into_iter().map(|r| work_brief(g, r, outcome_cap, written)).collect();
+    recent_done.truncate(done_cap);
+    recent_done.reverse();
+    let recent_done: Vec<Value> = recent_done
+        .into_iter()
+        .map(|r| work_brief(g, r, done_outcome_cap, written, compact, true))
+        .collect();
+
     let claims: Vec<Value> = rs
         .iter()
         .filter(|r| r.kind == "Claim" && r.live() && !g.replaced_by.contains_key(&r.id))
         .take(claim_cap)
-        .map(|c| claim_brief(g, c, written))
+        .map(|c| claim_brief(g, c, written, compact, Some(qid)))
         .collect();
-    let pending: Vec<Value> = rs
+
+    let pending_recs: Vec<&Record> = rs
         .iter()
+        .copied()
         .filter(|r| r.kind == "Decision" && r.status == "pending")
-        .take(PENDING_CAP)
-        .map(|d| decision_brief(d))
         .collect();
+    let pending_total = pending_recs.len();
+    let pending_omitted = pending_total.saturating_sub(PENDING_CAP);
+    let pending_ids: HashSet<String> = pending_recs.iter().take(PENDING_CAP).map(|d| d.id.clone()).collect();
+    let pending: Vec<Value> = pending_recs.into_iter().take(PENDING_CAP).map(decision_brief).collect();
 
     let mut m = Map::new();
     m.insert("question".into(), json!(qid));
@@ -368,71 +519,96 @@ fn branch_detail(g: &Graph, qid: &str, primary: bool, compact: bool, written: &H
         m.insert("claims".into(), Value::Array(claims));
     }
     m.insert("pending_decisions".into(), Value::Array(pending));
-    Value::Object(m)
+    if pending_omitted > 0 {
+        m.insert("pending_omitted".into(), json!(pending_omitted));
+    }
+
+    BranchDetailResult {
+        value: Value::Object(m),
+        siblings_total,
+        children_total,
+        pending_total,
+        path_total,
+        pending_ids,
+    }
 }
 
-/// Chronological milestones: recent `done` (oldest→newest) → `running` → `planned`.
-/// Scoped to the PRIMARY focus subtree when focus is set (so a secondary root never drags the whole
-/// project in); otherwise to open branches across the project.
-fn build_milestones(g: &Graph, primary_focus: Option<&str>, written: &HashSet<&str>) -> (&'static str, Vec<Value>) {
-    let (scope_name, allowed): (&'static str, Option<HashSet<String>>) = match primary_focus {
-        Some(qid) => ("focus", Some(focus_scope_questions(g, qid))),
+fn scope_filter(g: &Graph, primary_focus: Option<&str>) -> (&'static str, Option<HashSet<String>>) {
+    match primary_focus {
+        Some(qid) => ("focus", Some(open_subtree_questions(g, qid))),
         None => ("project", None),
-    };
-    let in_scope = |r: &Record| -> bool {
-        match &allowed {
-            Some(set) => r.under.as_deref().is_some_and(|u| set.contains(u)),
-            None => in_open_branch(g, r),
-        }
-    };
+    }
+}
+
+fn record_in_scope(g: &Graph, r: &Record, allowed: &Option<HashSet<String>>) -> bool {
+    match allowed {
+        Some(set) => r.under.as_deref().is_some_and(|u| set.contains(u)),
+        None => in_open_branch(g, r),
+    }
+}
+
+fn build_milestones(
+    g: &Graph,
+    primary_focus: Option<&str>,
+    written: &HashSet<&str>,
+    compact: bool,
+) -> (&'static str, Vec<Value>) {
+    let (scope_name, allowed) = scope_filter(g, primary_focus);
+    let done_cap = if compact { COMPACT_MILESTONE_DONE_CAP } else { MILESTONE_DONE_CAP };
+    let run_cap = if compact { COMPACT_MILESTONE_RUNNING_CAP } else { MILESTONE_RUNNING_CAP };
+    let plan_cap = if compact { COMPACT_MILESTONE_PLANNED_CAP } else { MILESTONE_PLANNED_CAP };
 
     let mut done: Vec<&Record> = g
         .records
         .values()
-        .filter(|r| r.kind == "Work" && r.status == "done" && in_scope(r))
+        .filter(|r| r.kind == "Work" && r.status == "done" && record_in_scope(g, r, &allowed))
         .collect();
     done.sort_by(|a, b| (b.latest_date(), b.line).cmp(&(a.latest_date(), a.line)));
-    done.truncate(MILESTONE_DONE_CAP);
-    done.reverse(); // chronological oldest -> newest
+    done.truncate(done_cap);
+    done.reverse();
 
-    let mut running: Vec<&Record> = g
-        .records
-        .values()
-        .filter(|r| r.kind == "Work" && r.status == "running" && in_scope(r))
-        .collect();
-    running.sort_by(|a, b| (a.at.as_str(), a.line).cmp(&(b.at.as_str(), b.line)));
-    running.truncate(MILESTONE_RUNNING_CAP);
+    let running = select_active_works(
+        g.records
+            .values()
+            .filter(|r| r.kind == "Work" && r.status == "running" && record_in_scope(g, r, &allowed)),
+        run_cap,
+        written,
+    );
 
-    let mut planned: Vec<&Record> = g
-        .records
-        .values()
-        .filter(|r| r.kind == "Work" && r.status == "planned" && in_scope(r))
-        .collect();
-    planned.sort_by(|a, b| (a.at.as_str(), a.line).cmp(&(b.at.as_str(), b.line)));
-    planned.truncate(MILESTONE_PLANNED_CAP);
+    let planned = select_active_works(
+        g.records
+            .values()
+            .filter(|r| r.kind == "Work" && r.status == "planned" && record_in_scope(g, r, &allowed)),
+        plan_cap,
+        written,
+    );
 
     let items = done
         .into_iter()
         .chain(running)
         .chain(planned)
-        .map(|r| milestone_brief(g, r, written))
+        .map(|r| milestone_brief(g, r, written, compact, primary_focus))
         .collect();
     (scope_name, items)
 }
 
-/// Live, non-replaced Claims scoped like `milestones`, favoring direct focus & recency.
-fn build_key_claims(g: &Graph, primary_focus: Option<&str>, written: &HashSet<&str>) -> Vec<Value> {
-    let allowed = primary_focus.map(|qid| focus_scope_questions(g, qid));
-    let in_scope = |r: &Record| -> bool {
-        match &allowed {
-            Some(set) => r.under.as_deref().is_some_and(|u| set.contains(u)),
-            None => in_open_branch(g, r),
-        }
-    };
+fn build_key_claims(
+    g: &Graph,
+    primary_focus: Option<&str>,
+    written: &HashSet<&str>,
+    compact: bool,
+) -> Vec<Value> {
+    let (_, allowed) = scope_filter(g, primary_focus);
+    let cap = if compact { COMPACT_KEY_CLAIMS_CAP } else { KEY_CLAIMS_CAP };
     let mut cs: Vec<(&Record, bool, usize, usize)> = g
         .records
         .values()
-        .filter(|r| r.kind == "Claim" && r.live() && !g.replaced_by.contains_key(&r.id) && in_scope(r))
+        .filter(|r| {
+            r.kind == "Claim"
+                && r.live()
+                && !g.replaced_by.contains_key(&r.id)
+                && record_in_scope(g, r, &allowed)
+        })
         .map(|c| {
             let (s, w) = g.supports_weakens(&c.id);
             let direct = primary_focus.is_some_and(|p| c.under.as_deref() == Some(p));
@@ -442,7 +618,70 @@ fn build_key_claims(g: &Graph, primary_focus: Option<&str>, written: &HashSet<&s
     cs.sort_by(|a, b| {
         (b.1, b.0.latest_date(), b.2 + b.3, b.0.line).cmp(&(a.1, a.0.latest_date(), a.2 + a.3, a.0.line))
     });
-    cs.into_iter().take(KEY_CLAIMS_CAP).map(|(c, _, _, _)| claim_brief(g, c, written)).collect()
+    cs.into_iter()
+        .take(cap)
+        .map(|(c, _, _, _)| claim_brief(g, c, written, compact, primary_focus))
+        .collect()
+}
+
+fn build_refuted_claims(
+    g: &Graph,
+    primary_focus: Option<&str>,
+    written: &HashSet<&str>,
+    compact: bool,
+) -> Vec<Value> {
+    let (_, allowed) = scope_filter(g, primary_focus);
+    let mut cs: Vec<(&Record, bool)> = g
+        .records
+        .values()
+        .filter(|r| {
+            r.kind == "Claim"
+                && r.status == "refuted"
+                && !g.replaced_by.contains_key(&r.id)
+                && record_in_scope(g, r, &allowed)
+        })
+        .map(|c| (c, primary_focus.is_some_and(|p| c.under.as_deref() == Some(p))))
+        .collect();
+    cs.sort_by(|a, b| (b.1, b.0.latest_date(), b.0.line).cmp(&(a.1, a.0.latest_date(), a.0.line)));
+    cs.into_iter()
+        .take(REFUTED_CLAIMS_CAP)
+        .map(|(c, _)| refuted_claim_brief(c, written, compact, primary_focus))
+        .collect()
+}
+
+fn build_recent_decisions(g: &Graph, primary_focus: Option<&str>, compact: bool) -> Vec<Value> {
+    let (_, allowed) = scope_filter(g, primary_focus);
+    let mut ds: Vec<(&Record, bool)> = g
+        .records
+        .values()
+        .filter(|r| r.kind == "Decision" && r.status == "made" && record_in_scope(g, r, &allowed))
+        .map(|d| (d, primary_focus.is_some_and(|p| d.under.as_deref() == Some(p))))
+        .collect();
+    ds.sort_by(|a, b| (b.1, b.0.latest_date(), b.0.line).cmp(&(a.1, a.0.latest_date(), a.0.line)));
+    ds.into_iter()
+        .take(RECENT_DECISIONS_CAP)
+        .map(|(d, _)| made_decision_brief(d, compact, primary_focus))
+        .collect()
+}
+
+fn build_wrap(g: &Graph, current: Option<&Session>, touched_ids: &[String]) -> Vec<String> {
+    let Some(s) = current else { return Vec::new() };
+    let mut wrap = Vec::new();
+    for qid in touched_ids {
+        if let Some(q) = g.get(qid).filter(|r| r.kind == "Question" && r.status == "open") {
+            if q.positions.is_empty() {
+                wrap.push(format!("질문 `{}`에 현재 입장(position)이 없습니다", q.id));
+            } else if let Some(newer) = g.stale_date(q) {
+                wrap.push(format!("질문 `{}`의 입장이 최신 결과({newer})보다 오래되었습니다", q.id));
+            }
+        }
+    }
+    for wid in s.ids("write") {
+        if let Some(w) = g.get(&wid).filter(|r| r.kind == "Work" && r.status == "running" && r.outcomes.is_empty()) {
+            wrap.push(format!("진행 중인 작업 `{}`에 아직 outcome이 없습니다", w.id));
+        }
+    }
+    wrap
 }
 
 fn write_summary(r: &Record) -> String {
@@ -453,8 +692,59 @@ fn write_summary(r: &Record) -> String {
         .unwrap_or_else(|| cut(&r.text, 120))
 }
 
-/// Serialized byte length including `omitted` and trailing `\n`.
-fn rendered_size(root: &mut Value, omitted: &[String]) -> usize {
+struct TrimContext {
+    focus_siblings_total: usize,
+    focus_children_total: usize,
+    focus_pending_total: usize,
+    focus_path_total: usize,
+    root_children_totals: HashMap<String, usize>,
+    has_focus: bool,
+    compact: bool,
+}
+
+fn set_omitted_count(obj: &mut Map<String, Value>, key: &str, total: usize, current_len: usize) {
+    let missing = total.saturating_sub(current_len);
+    if missing > 0 {
+        obj.insert(key.into(), json!(missing));
+    } else {
+        obj.remove(key);
+    }
+}
+
+fn sync_omitted_counts(root: &mut Value, ctx: &TrimContext) {
+    if let Some(f0) = root
+        .get_mut("focus")
+        .and_then(Value::as_array_mut)
+        .and_then(|a| a.first_mut())
+        .and_then(Value::as_object_mut)
+    {
+        if let Some(n) = f0.get("siblings").and_then(Value::as_array).map(Vec::len) {
+            set_omitted_count(f0, "siblings_omitted", ctx.focus_siblings_total, n);
+        }
+        if let Some(n) = f0.get("children").and_then(Value::as_array).map(Vec::len) {
+            set_omitted_count(f0, "children_omitted", ctx.focus_children_total, n);
+        }
+        if let Some(n) = f0.get("pending_decisions").and_then(Value::as_array).map(Vec::len) {
+            set_omitted_count(f0, "pending_omitted", ctx.focus_pending_total, n);
+        }
+        if let Some(n) = f0.get("path").and_then(Value::as_array).map(Vec::len) {
+            set_omitted_count(f0, "path_omitted", ctx.focus_path_total, n);
+        }
+    }
+    if let Some(roots) = root.get_mut("roots").and_then(Value::as_array_mut) {
+        for r in roots.iter_mut() {
+            let Some(obj) = r.as_object_mut() else { continue };
+            let Some(id) = obj.get("id").and_then(Value::as_str).map(str::to_string) else { continue };
+            let Some(kids_len) = obj.get("children").and_then(Value::as_array).map(Vec::len) else { continue };
+            if let Some(&total) = ctx.root_children_totals.get(&id) {
+                set_omitted_count(obj, "children_omitted", total, kids_len);
+            }
+        }
+    }
+}
+
+fn rendered_size(root: &mut Value, ctx: &TrimContext, omitted: &[String]) -> usize {
+    sync_omitted_counts(root, ctx);
     if let Some(obj) = root.as_object_mut() {
         if omitted.is_empty() {
             obj.remove("omitted");
@@ -465,13 +755,173 @@ fn rendered_size(root: &mut Value, omitted: &[String]) -> usize {
     size(&base::dumps(root, false)) + 1
 }
 
-fn enforce_budget(g: &Graph, root: &mut Value, budget: usize) {
-    let mut omitted: Vec<String> = Vec::new();
-    if rendered_size(root, &omitted) <= budget {
-        return;
-    }
+fn is_in_session(v: &Value) -> bool {
+    v.get("in_session").and_then(Value::as_bool).unwrap_or(false)
+}
 
-    // Pass 1: demote secondary focus[1] into touched_questions
+fn active_work_rank<'a>(g: &'a Graph, v: &Value) -> (bool, &'a str, usize) {
+    let in_s = is_in_session(v);
+    let Some(id) = v.get("id").and_then(Value::as_str) else { return (in_s, "", 0) };
+    match g.get(id) {
+        Some(r) => (in_s, r.latest_date(), r.line),
+        None => (in_s, "", 0),
+    }
+}
+
+fn drop_lowest_priority_work(
+    g: &Graph,
+    arr: &mut Vec<Value>,
+    keep: usize,
+    status_filter: Option<&str>,
+) -> bool {
+    let matches = |v: &Value| status_filter.is_none_or(|s| v.get("status").and_then(Value::as_str) == Some(s));
+    if arr.iter().filter(|v| matches(v)).count() <= keep {
+        return false;
+    }
+    let idx = arr
+        .iter()
+        .enumerate()
+        .filter(|(_, v)| matches(v))
+        .min_by(|(_, a), (_, b)| active_work_rank(g, a).cmp(&active_work_rank(g, b)))
+        .map(|(i, _)| i);
+    if let Some(i) = idx {
+        arr.remove(i);
+        return true;
+    }
+    false
+}
+
+fn drop_only_non_overlap_peer(arr: &mut Vec<Value>, keep: usize) -> bool {
+    if arr.len() <= keep {
+        return false;
+    }
+    let idx = arr
+        .iter()
+        .rposition(|v| !v.get("overlap").and_then(Value::as_bool).unwrap_or(false));
+    if let Some(i) = idx {
+        arr.remove(i);
+        return true;
+    }
+    false
+}
+
+fn pop_top(root: &mut Value, field: &str, keep: usize, remove_empty: bool) -> bool {
+    let shrunk = if let Some(arr) = root.get_mut(field).and_then(Value::as_array_mut) {
+        if arr.len() > keep {
+            arr.pop();
+            true
+        } else {
+            false
+        }
+    } else {
+        false
+    };
+    if shrunk && remove_empty {
+        let empty = root.get(field).and_then(Value::as_array).is_some_and(Vec::is_empty);
+        if empty {
+            if let Some(obj) = root.as_object_mut() {
+                obj.remove(field);
+            }
+        }
+    }
+    shrunk
+}
+
+fn focus0_arr<'a>(root: &'a mut Value, field: &str) -> Option<&'a mut Vec<Value>> {
+    root.get_mut("focus")?
+        .as_array_mut()?
+        .first_mut()?
+        .get_mut(field)?
+        .as_array_mut()
+}
+
+fn root0_children(root: &mut Value) -> Option<&mut Vec<Value>> {
+    root.get_mut("roots")?
+        .as_array_mut()?
+        .first_mut()?
+        .get_mut("children")?
+        .as_array_mut()
+}
+
+fn pop_focus0(root: &mut Value, field: &str, keep: usize) -> bool {
+    if let Some(arr) = focus0_arr(root, field) {
+        if arr.len() > keep {
+            arr.pop();
+            return true;
+        }
+    }
+    false
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum MilestoneTrim {
+    AboveFloor,
+    Emergency,
+}
+
+#[derive(Clone, Copy, PartialEq, Eq)]
+enum TrimOutcome {
+    None,
+    DemotedSecondaryFocus,
+    Trimmed,
+}
+
+fn trim_milestone_one(g: &Graph, arr: &mut Vec<Value>, mode: MilestoneTrim) -> bool {
+    if drop_lowest_priority_work(g, arr, MILESTONE_FLOOR_DONE, Some("done"))
+        || drop_lowest_priority_work(g, arr, MILESTONE_FLOOR_PLANNED, Some("planned"))
+        || drop_lowest_priority_work(g, arr, MILESTONE_FLOOR_RUNNING, Some("running"))
+    {
+        return true;
+    }
+    if mode == MilestoneTrim::AboveFloor {
+        return false;
+    }
+    if drop_lowest_priority_work(g, arr, 1, Some("running"))
+        || drop_lowest_priority_work(g, arr, 0, Some("done"))
+        || drop_lowest_priority_work(g, arr, 0, Some("planned"))
+    {
+        return true;
+    }
+    if !arr.is_empty() {
+        arr.remove(0);
+        return true;
+    }
+    false
+}
+
+fn shrink_prose_field(obj: &mut Map<String, Value>, key: &str, keep_short: bool) -> bool {
+    let Some(s) = obj.get(key).and_then(Value::as_str) else { return false };
+    let chars = base::len(s);
+    if chars <= 24 {
+        if keep_short {
+            return false;
+        }
+        obj.remove(key);
+        return true;
+    }
+    obj.insert(key.into(), json!(cut(s, chars / 2)));
+    true
+}
+
+fn shrink_question_prose(q: &mut Value) -> bool {
+    let Some(obj) = q.as_object_mut() else { return false };
+    if let Some(pos) = obj.get_mut("position").and_then(Value::as_object_mut) {
+        if shrink_prose_field(pos, "text", false) {
+            if !pos.contains_key("text") {
+                obj.insert("position".into(), Value::Null);
+            }
+            return true;
+        }
+        obj.insert("position".into(), Value::Null);
+        return true;
+    }
+    if shrink_prose_field(obj, "text", false) {
+        return true;
+    }
+    shrink_prose_field(obj, "title", true)
+}
+
+fn demote_secondary_focus(g: &Graph, root: &mut Value, omitted: &mut Vec<String>) -> bool {
     let mut demoted_id: Option<String> = None;
     if let Some(focus) = root.get_mut("focus").and_then(Value::as_array_mut) {
         if focus.len() > 1 {
@@ -482,237 +932,304 @@ fn enforce_budget(g: &Graph, root: &mut Value, budget: usize) {
             }
         }
     }
-    if let Some(qid) = demoted_id {
-        if let Some(q) = g.get(&qid) {
-            if let Some(tq) = root.get_mut("touched_questions").and_then(Value::as_array_mut) {
-                tq.insert(0, json!({"id": q.id, "title": q.title, "status": q.status}));
+    let Some(qid) = demoted_id else { return false };
+    if let Some(q) = g.get(&qid) {
+        if let Some(tq) = root.get_mut("touched_questions").and_then(Value::as_array_mut) {
+            tq.insert(0, json!({"id": q.id, "title": q.title, "status": q.status}));
+        }
+    }
+    true
+}
+
+fn trim_peripheral_session(root: &mut Value) -> bool {
+    for (field, keep) in [("browsed", 0), ("touched_questions", 0), ("session_writes", 0)] {
+        if pop_top(root, field, keep, false) {
+            return true;
+        }
+    }
+    root.get_mut("other_sessions")
+        .and_then(Value::as_array_mut)
+        .is_some_and(|peers| drop_only_non_overlap_peer(peers, 2))
+}
+
+fn trim_secondary_map(root: &mut Value, ctx: &TrimContext) -> bool {
+    if pop_focus0(root, "children", 0) {
+        return true;
+    }
+    if let Some(roots) = root.get_mut("roots").and_then(Value::as_array_mut) {
+        if roots.len() > 8 {
+            roots.truncate(1 + (roots.len() - 1) / 2);
+            return true;
+        }
+        if roots.len() > 1 {
+            roots.pop();
+            return true;
+        }
+    }
+    let root_kids_keep = if ctx.has_focus { 0 } else { 4 };
+    if let Some(kids) = root0_children(root) {
+        if kids.len() > root_kids_keep {
+            kids.pop();
+            return true;
+        }
+    }
+    pop_top(root, "project_pending", if ctx.has_focus { 0 } else { 2 }, false)
+}
+
+fn trim_secondary_evidence(root: &mut Value) -> bool {
+    if let Some(path) = focus0_arr(root, "path") {
+        if path.len() > 3 {
+            path.remove(1);
+            return true;
+        }
+    }
+    for field in ["recent_done", "planned", "running"] {
+        if let Some(works) = focus0_arr(root, field) {
+            for w in works.iter_mut() {
+                if let Some(outs) = w.get_mut("outcomes").and_then(Value::as_array_mut) {
+                    if outs.len() > 1 {
+                        outs.remove(0);
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    if pop_focus0(root, "claims", 0) {
+        return true;
+    }
+    for (field, keep, rm_empty) in [
+        ("refuted_claims", 1, true),
+        ("recent_decisions", 1, true),
+        ("key_claims", 2, false),
+    ] {
+        if pop_top(root, field, keep, rm_empty) {
+            return true;
+        }
+    }
+    false
+}
+
+fn trim_siblings_and_pending(root: &mut Value) -> bool {
+    if pop_focus0(root, "siblings", 2) {
+        return true;
+    }
+    for field in ["refuted_claims", "recent_decisions"] {
+        if pop_top(root, field, 0, true) {
+            return true;
+        }
+    }
+    if let Some(path) = focus0_arr(root, "path") {
+        if path.len() > 2 {
+            path.remove(1);
+            return true;
+        }
+    }
+    if pop_focus0(root, "pending_decisions", 2) || pop_top(root, "wrap", 2, false) {
+        return true;
+    }
+    if root
+        .get_mut("other_sessions")
+        .and_then(Value::as_array_mut)
+        .is_some_and(|peers| drop_only_non_overlap_peer(peers, 0))
+    {
+        return true;
+    }
+    pop_focus0(root, "siblings", 0) || pop_focus0(root, "pending_decisions", 1)
+}
+
+fn trim_focus_works(g: &Graph, root: &mut Value) -> bool {
+    if let Some(arr) = focus0_arr(root, "recent_done") {
+        if drop_lowest_priority_work(g, arr, 1, None) {
+            return true;
+        }
+        for w in arr.iter_mut() {
+            if let Some(obj) = w.as_object_mut() {
+                if obj.remove("need").is_some() || obj.remove("expect").is_some() {
+                    return true;
+                }
+            }
+        }
+    }
+    focus0_arr(root, "planned").is_some_and(|arr| drop_lowest_priority_work(g, arr, 1, None))
+        || focus0_arr(root, "running").is_some_and(|arr| drop_lowest_priority_work(g, arr, 1, None))
+}
+
+fn trim_milestones(g: &Graph, root: &mut Value, mode: MilestoneTrim) -> bool {
+    root.get_mut("milestones")
+        .and_then(Value::as_array_mut)
+        .is_some_and(|ms| trim_milestone_one(g, ms, mode))
+}
+
+fn strip_compact_done_milestone_summary(root: &mut Value, ctx: &TrimContext) -> bool {
+    if !ctx.compact {
+        return false;
+    }
+    if let Some(ms) = root.get_mut("milestones").and_then(Value::as_array_mut) {
+        for m in ms.iter_mut() {
+            let is_done = m.get("status").and_then(Value::as_str) == Some("done");
+            let has_title = m.get("title").and_then(Value::as_str).is_some_and(|s| !s.is_empty());
+            if is_done && has_title {
+                if let Some(obj) = m.as_object_mut() {
+                    if obj.remove("summary").is_some() {
+                        return true;
+                    }
+                }
+            }
+        }
+    }
+    false
+}
+
+fn trim_emergency(g: &Graph, root: &mut Value, ctx: &TrimContext, omitted: &mut Vec<String>) -> bool {
+    if omitted.len() > 1 {
+        *omitted = vec!["예산 초과로 일부 항목 생략 — rgraph scope/show로 조회".to_string()];
+        return true;
+    }
+    if strip_compact_done_milestone_summary(root, ctx) {
+        return true;
+    }
+    if let Some(path) = focus0_arr(root, "path") {
+        if path.len() > 1 {
+            path.remove(0);
+            return true;
+        }
+    }
+    for field in ["session_written_ids", "key_claims", "wrap", "project_pending", "other_sessions"] {
+        if pop_top(root, field, 0, false) {
+            return true;
+        }
+    }
+    if let Some(kids) = root0_children(root) {
+        if !kids.is_empty() {
+            kids.pop();
+            return true;
+        }
+    }
+    if trim_milestones(g, root, MilestoneTrim::Emergency) {
+        return true;
+    }
+    for field in ["recent_done", "planned", "running", "pending_decisions"] {
+        if pop_focus0(root, field, 0) {
+            return true;
+        }
+    }
+    if let Some(leaf) = focus0_arr(root, "path").and_then(|p| p.first_mut()) {
+        if shrink_question_prose(leaf) {
+            return true;
+        }
+    }
+    if let Some(r0) = root.get_mut("roots").and_then(Value::as_array_mut).and_then(|r| r.first_mut()) {
+        if shrink_question_prose(r0) {
+            return true;
+        }
+    }
+    if pop_top(root, "roots", 0, false) {
+        return true;
+    }
+    if !omitted.is_empty() {
+        omitted.clear();
+        return true;
+    }
+    false
+}
+
+fn trim_one_step(g: &Graph, root: &mut Value, ctx: &TrimContext, omitted: &mut Vec<String>) -> TrimOutcome {
+    if demote_secondary_focus(g, root, omitted) {
+        return TrimOutcome::DemotedSecondaryFocus;
+    }
+    let trimmed = trim_peripheral_session(root)
+        || trim_secondary_map(root, ctx)
+        || trim_secondary_evidence(root)
+        || trim_milestones(g, root, MilestoneTrim::AboveFloor)
+        || trim_siblings_and_pending(root)
+        || trim_focus_works(g, root)
+        || trim_emergency(g, root, ctx, omitted);
+    if trimmed { TrimOutcome::Trimmed } else { TrimOutcome::None }
+}
+
+fn bounded_fallback_session(session: &Value) -> Value {
+    let Some(obj) = session.as_object() else { return Value::Null };
+    let mut out = Map::new();
+    for key in ["mode", "short", "agent"] {
+        if let Some(v) = obj.get(key) {
+            out.insert(key.into(), v.clone());
+        }
+    }
+    for key in ["question", "primary_focus"] {
+        match obj.get(key).and_then(Value::as_str) {
+            Some(s) if s.len() <= 120 => {
+                out.insert(key.into(), json!(s));
+            }
+            _ => {
+                out.insert(key.into(), Value::Null);
+            }
+        }
+    }
+    Value::Object(out)
+}
+
+fn enforce_budget(g: &Graph, root: &mut Value, ctx: &TrimContext, budget: usize) {
+    let mut omitted: Vec<String> = Vec::new();
+    if rendered_size(root, ctx, &omitted) <= budget {
+        return;
+    }
+
+    let mut trimmed_after_focus = false;
+    while rendered_size(root, ctx, &omitted) > budget {
+        match trim_one_step(g, root, ctx, &mut omitted) {
+            TrimOutcome::None => break,
+            TrimOutcome::DemotedSecondaryFocus => {}
+            TrimOutcome::Trimmed => trimmed_after_focus = true,
+        }
+    }
+
+    if trimmed_after_focus && !omitted.iter().any(|s| s.contains("예산")) {
+        let note = "예산 한도 맞춤을 위해 일부 항목 생략 — rgraph scope/show로 조회".to_string();
+        omitted.push(note);
+        while rendered_size(root, ctx, &omitted) > budget {
+            if trim_one_step(g, root, ctx, &mut omitted) == TrimOutcome::None {
+                omitted.clear();
+                break;
             }
         }
     }
 
-    // Pass 2: trim secondary lists inside focus[0] (recent_done keeps the NEWEST entries!)
-    if rendered_size(root, &omitted) > budget {
-        if let Some(f0) = root.get_mut("focus").and_then(Value::as_array_mut).and_then(|a| a.first_mut()) {
-            if let Some(arr) = f0.get_mut("recent_done").and_then(Value::as_array_mut) {
-                if arr.len() > 2 {
-                    let extra = arr.len() - 2;
-                    arr.drain(..extra); // chronological oldest->newest: drop oldest so newest 2 survive
-                    omitted.push(format!("focus[0].recent_done {extra}건 생략"));
-                }
+    if rendered_size(root, ctx, &omitted) > budget {
+        let proj = root
+            .get("graph")
+            .and_then(|x| x.get("project"))
+            .and_then(Value::as_str)
+            .unwrap_or("");
+        let session = bounded_fallback_session(root.get("session").unwrap_or(&Value::Null));
+        *root = json!({
+            "graph": {"project": cut(proj, 60)},
+            "session": session,
+            "wrap": [],
+            "milestones": [],
+            "roots": [],
+            "focus": [],
+            "omitted": ["예산 초과 — rgraph scope/show"],
+        });
+        for key in ["omitted", "wrap", "milestones", "roots", "focus"] {
+            if size(&base::dumps(root, false)) + 1 <= budget {
+                break;
             }
-            for (field, cap) in [("claims", 4usize), ("siblings", 4), ("children", 4)] {
-                if let Some(arr) = f0.get_mut(field).and_then(Value::as_array_mut) {
-                    if arr.len() > cap {
-                        let extra = arr.len() - cap;
-                        arr.truncate(cap);
-                        omitted.push(format!("focus[0].{field} {extra}건 생략"));
-                    }
-                }
+            if let Some(obj) = root.as_object_mut() {
+                obj.remove(key);
             }
         }
     }
+}
 
-    // Pass 3: trim session_writes, key_claims, and roots[].children
-    if rendered_size(root, &omitted) > budget {
-        if let Some(sw) = root.get_mut("session_writes").and_then(Value::as_array_mut) {
-            if sw.len() > 4 {
-                let extra = sw.len() - 4;
-                sw.truncate(4);
-                omitted.push(format!("session_writes {extra}건 생략"));
-            }
-        }
-        if let Some(kc) = root.get_mut("key_claims").and_then(Value::as_array_mut) {
-            if kc.len() > 4 {
-                let extra = kc.len() - 4;
-                kc.truncate(4);
-                omitted.push(format!("key_claims {extra}건 생략"));
-            }
-        }
-        if let Some(roots) = root.get_mut("roots").and_then(Value::as_array_mut) {
-            for r in roots.iter_mut() {
-                if let Some(kids) = r.get_mut("children").and_then(Value::as_array_mut) {
-                    if kids.len() > 5 {
-                        let extra = kids.len() - 5;
-                        kids.truncate(5);
-                        omitted.push(format!("roots.children {extra}건 생략"));
-                    }
-                }
-            }
+fn pin_focused_root_first<'a>(g: &Graph, root_recs: &mut Vec<&'a Record>, primary: Option<&str>) {
+    let focused_root_id = primary.and_then(|qid| g.ancestors(qid).first().map(|q| q.id.as_str()));
+    if let Some(frid) = focused_root_id {
+        if let Some(pos) = root_recs.iter().position(|r| r.id == frid) {
+            let focused = root_recs.remove(pos);
+            root_recs.insert(0, focused);
         }
     }
-
-    // Pass 4: slim nested outcomes inside focus[0] (recording omission!) and strip root children text
-    if rendered_size(root, &omitted) > budget {
-        let mut trimmed_outs = 0usize;
-        if let Some(f0) = root.get_mut("focus").and_then(Value::as_array_mut).and_then(|a| a.first_mut()) {
-            for field in ["running", "planned", "recent_done"] {
-                if let Some(works) = f0.get_mut(field).and_then(Value::as_array_mut) {
-                    for w in works.iter_mut() {
-                        if let Some(outs) = w.get_mut("outcomes").and_then(Value::as_array_mut) {
-                            if outs.len() > 1 {
-                                trimmed_outs += outs.len() - 1;
-                                let last = outs.pop().unwrap();
-                                outs.clear();
-                                outs.push(last);
-                            }
-                        }
-                    }
-                }
-            }
-        }
-        if trimmed_outs > 0 {
-            omitted.push(format!("focus[0] 이전 outcome {trimmed_outs}건 생략"));
-        }
-        if rendered_size(root, &omitted) > budget {
-            if let Some(roots) = root.get_mut("roots").and_then(Value::as_array_mut) {
-                for r in roots.iter_mut() {
-                    if let Some(kids) = r.get_mut("children").and_then(Value::as_array_mut) {
-                        for c in kids.iter_mut() {
-                            if let Some(obj) = c.as_object_mut() {
-                                obj.remove("text");
-                            }
-                        }
-                    }
-                }
-            }
-        }
-    }
-
-    // Pass 5: hard cap on multi-root graphs, focus work fields, and secondary lists
-    if rendered_size(root, &omitted) > budget {
-        if let Some(roots) = root.get_mut("roots").and_then(Value::as_array_mut) {
-            if roots.len() > 4 {
-                let extra = roots.len() - 4;
-                roots.truncate(4);
-                omitted.push(format!("roots {extra}건 생략 — rgraph outline"));
-            }
-        }
-        if let Some(f0) = root.get_mut("focus").and_then(Value::as_array_mut).and_then(|a| a.first_mut()) {
-            for field in ["running", "planned"] {
-                if let Some(works) = f0.get_mut(field).and_then(Value::as_array_mut) {
-                    if works.len() > 2 {
-                        let extra = works.len() - 2;
-                        works.truncate(2);
-                        omitted.push(format!("focus[0].{field} {extra}건 생략"));
-                    }
-                }
-            }
-            if let Some(works) = f0.get_mut("recent_done").and_then(Value::as_array_mut) {
-                for w in works.iter_mut() {
-                    if let Some(obj) = w.as_object_mut() {
-                        obj.remove("need");
-                        obj.remove("expect");
-                        obj.remove("ref");
-                    }
-                }
-            }
-        }
-        for (field, cap) in [("touched_questions", 5usize), ("browsed", 4), ("session_writes", 2), ("project_pending", 4)] {
-            if let Some(arr) = root.get_mut(field).and_then(Value::as_array_mut) {
-                if arr.len() > cap {
-                    let extra = arr.len() - cap;
-                    arr.truncate(cap);
-                    omitted.push(format!("{field} {extra}건 생략"));
-                }
-            }
-        }
-    }
-
-    // Pass 6: guaranteed hard-cap loop so worst-case Korean / multi-root graphs NEVER exceed `budget`
-    let mut hard_trimmed = false;
-    while rendered_size(root, &omitted) > budget {
-        let mut shrunk = false;
-        // 6a: drop non-essential arrays element by element
-        for (field, keep) in [
-            ("browsed", 0usize),
-            ("session_writes", 0),
-            ("touched_questions", 0),
-            ("project_pending", 1),
-            ("wrap", 2),
-            ("key_claims", 2),
-            ("milestones", 3),
-        ] {
-            if let Some(arr) = root.get_mut(field).and_then(Value::as_array_mut) {
-                if arr.len() > keep {
-                    arr.pop();
-                    shrunk = true;
-                    break;
-                }
-            }
-        }
-        if shrunk {
-            hard_trimmed = true;
-            continue;
-        }
-        // 6b: shrink focus[0] lists (recent_done drops oldest first!)
-        if let Some(f0) = root.get_mut("focus").and_then(Value::as_array_mut).and_then(|a| a.first_mut()) {
-            if let Some(arr) = f0.get_mut("recent_done").and_then(Value::as_array_mut) {
-                if arr.len() > 1 {
-                    arr.remove(0);
-                    hard_trimmed = true;
-                    continue;
-                }
-            }
-            for (field, keep) in [("claims", 0usize), ("siblings", 0), ("children", 0), ("planned", 0), ("running", 1), ("recent_done", 0)] {
-                if let Some(arr) = f0.get_mut(field).and_then(Value::as_array_mut) {
-                    if arr.len() > keep {
-                        arr.pop();
-                        shrunk = true;
-                        break;
-                    }
-                }
-            }
-            if shrunk {
-                hard_trimmed = true;
-                continue;
-            }
-        }
-        // 6c: shrink roots & root children
-        if let Some(roots) = root.get_mut("roots").and_then(Value::as_array_mut) {
-            if roots.len() > 1 {
-                roots.pop();
-                hard_trimmed = true;
-                continue;
-            }
-            if let Some(kids) = roots.first_mut().and_then(|r| r.get_mut("children")).and_then(Value::as_array_mut) {
-                if !kids.is_empty() {
-                    kids.pop();
-                    hard_trimmed = true;
-                    continue;
-                }
-            }
-        }
-        // 6d: shrink remaining lists (`session_written_ids`, `key_claims`, `milestones`)
-        for field in ["session_written_ids", "key_claims", "milestones", "wrap", "project_pending"] {
-            if let Some(arr) = root.get_mut(field).and_then(Value::as_array_mut) {
-                if !arr.is_empty() {
-                    arr.pop();
-                    shrunk = true;
-                    break;
-                }
-            }
-        }
-        if shrunk {
-            hard_trimmed = true;
-            continue;
-        }
-        // 6e: collapse omitted itself if it is the reason we exceed budget
-        if omitted.len() > 1 {
-            omitted = vec!["예산 초과로 일부 항목 생략 — rgraph scope/show로 조회".to_string()];
-            continue;
-        }
-        break;
-    }
-    if hard_trimmed && !omitted.iter().any(|s| s.contains("예산 한도")) {
-        omitted.push("예산 한도 맞춤을 위해 추가 항목 생략 — rgraph scope/show로 조회".to_string());
-        if rendered_size(root, &omitted) > budget {
-            omitted.pop();
-            if omitted.len() > 1 {
-                omitted = vec!["예산 한도 맞춤을 위해 일부 항목 생략 — rgraph scope/show로 조회".to_string()];
-            }
-        }
-    }
-    let _ = rendered_size(root, &omitted);
 }
 
 fn is_recent_session(s: &Session) -> bool {
@@ -741,48 +1258,75 @@ pub fn build_opts(g: &Graph, current: Option<&Session>, compact: bool) -> Value 
         .collect();
     let detail_set: HashSet<&str> = detail_ids.iter().map(|s| s.as_str()).collect();
     let has_focus = !detail_ids.is_empty();
+    let primary = detail_ids.first().map(|s| s.as_str());
 
-    let roots: Vec<Value> = g.roots().into_iter().map(|q| {
-        let mut kids = g.children(&q.id);
-        sort_questions_open_recent(&mut kids);
-        let child_cap = if compact && has_focus { 4 } else { ROOT_CHILDREN_CAP };
-        let children_omitted = kids.len().saturating_sub(child_cap);
-        let shown: Vec<Value> = kids.into_iter().take(child_cap).map(|c| {
-            if compact && has_focus {
-                let mut cm = Map::new();
-                cm.insert("id".into(), json!(c.id));
-                cm.insert("title".into(), json!(c.title));
-                cm.insert("status".into(), json!(c.status));
-                cm.insert("stale".into(), json!(g.stale_date(c)));
-                if written_set.contains(c.id.as_str()) {
-                    cm.insert("in_session".into(), json!(true));
-                }
-                Value::Object(cm)
-            } else {
-                q_compact(g, c, &written_set)
-            }
-        }).collect();
-        let mut m = Map::new();
-        m.insert("id".into(), json!(q.id));
-        m.insert("title".into(), json!(q.title));
-        m.insert("text".into(), json!(cut(&q.text, 120)));
-        m.insert("status".into(), json!(q.status));
-        m.insert("position".into(), json!(q.position().map(|p| json!({"at": p.at, "text": cut(&p.text, 140)}))));
-        m.insert("stale".into(), json!(g.stale_date(q)));
-        m.insert("children".into(), Value::Array(shown));
-        if children_omitted > 0 {
-            m.insert("children_omitted".into(), json!(children_omitted));
-        }
-        Value::Object(m)
-    }).collect();
-
-    let focus: Vec<Value> = detail_ids
+    let mut focus_results: Vec<BranchDetailResult> = detail_ids
         .iter()
         .enumerate()
         .map(|(idx, id)| branch_detail(g, id, idx == 0, compact, &written_set))
         .collect();
 
-    // Remaining non-rollup touched questions (including closed ones or active branches beyond focus cap)
+    let focus_pending_ids: HashSet<String> = focus_results
+        .first()
+        .map(|r| r.pending_ids.clone())
+        .unwrap_or_default();
+
+    let (focus_siblings_total, focus_children_total, focus_pending_total, focus_path_total) =
+        focus_results
+            .first()
+            .map(|r| (r.siblings_total, r.children_total, r.pending_total, r.path_total))
+            .unwrap_or((0, 0, 0, 0));
+    let focus: Vec<Value> = focus_results.drain(..).map(|r| r.value).collect();
+
+    let mut root_recs = g.roots();
+    pin_focused_root_first(g, &mut root_recs, primary);
+
+    let mut root_children_totals: HashMap<String, usize> = HashMap::new();
+    let roots: Vec<Value> = root_recs
+        .into_iter()
+        .enumerate()
+        .map(|(idx, q)| {
+            let is_unrelated_compact = compact && has_focus && idx > 0;
+            if is_unrelated_compact {
+                return q_stub(g, q, None);
+            }
+            let mut kids = g.children(&q.id);
+            sort_questions_open_recent(&mut kids);
+            let total_kids = kids.len();
+            root_children_totals.insert(q.id.clone(), total_kids);
+            let child_cap = if compact && has_focus { 4 } else { ROOT_CHILDREN_CAP };
+            let children_omitted = total_kids.saturating_sub(child_cap);
+            let shown: Vec<Value> = kids
+                .into_iter()
+                .take(child_cap)
+                .map(|c| {
+                    if compact && has_focus {
+                        q_stub(g, c, Some(&written_set))
+                    } else {
+                        q_compact(g, c, &written_set, false)
+                    }
+                })
+                .collect();
+            let mut m = Map::new();
+            m.insert("id".into(), json!(q.id));
+            m.insert("title".into(), json!(q.title));
+            m.insert("text".into(), json!(cut(&q.text, 120)));
+            m.insert("status".into(), json!(q.status));
+            if !(compact && has_focus) {
+                m.insert(
+                    "position".into(),
+                    json!(q.position().map(|p| json!({"at": p.at, "text": cut(&p.text, 140)}))),
+                );
+            }
+            m.insert("stale".into(), json!(g.stale_date(q)));
+            m.insert("children".into(), Value::Array(shown));
+            if children_omitted > 0 {
+                m.insert("children_omitted".into(), json!(children_omitted));
+            }
+            Value::Object(m)
+        })
+        .collect();
+
     let touched_questions: Vec<Value> = touched_ids
         .iter()
         .filter(|id| !detail_set.contains(id.as_str()))
@@ -804,83 +1348,91 @@ pub fn build_opts(g: &Graph, current: Option<&Session>, compact: bool) -> Value 
         .iter()
         .filter_map(|id| g.get(id))
         .take(writes_cap)
-        .map(|r| json!({
-            "id": r.id,
-            "title": r.title,
-            "kind": r.kind,
-            "status": r.status,
-            "under": r.under,
-            "summary": write_summary(r),
-        }))
+        .map(|r| {
+            json!({
+                "id": r.id,
+                "title": r.title,
+                "kind": r.kind,
+                "status": r.status,
+                "under": r.under,
+                "summary": write_summary(r),
+            })
+        })
         .collect();
 
-    // Overlap checks ALL non-rollup touched questions (not just the capped `focus[]` cards),
-    // filtering out stale abandoned sessions inactive for >48h.
     let my_touched_set: HashSet<&str> = touched_ids.iter().map(String::as_str).collect();
-    let other_sessions: Vec<Value> = sessions::all_sessions(&g.path)
+    let mut peer_rows: Vec<(bool, String, Value)> = sessions::all_sessions(&g.path)
         .into_iter()
         .filter(|s| s.on() && is_recent_session(s) && current.is_none_or(|c| c.key != s.key))
         .map(|s| {
             let of = session_focus(g, &s);
             let overlap = of.touched.iter().any(|q| my_touched_set.contains(q.as_str()));
-            json!({
+            let last_t = s.events.last().map(|e| e.t.clone()).unwrap_or_default();
+            let v = json!({
                 "short": s.key.short(),
                 "agent": s.current().map(|n| n.agent.name()),
                 "where": of.active.iter().take(3).cloned().collect::<Vec<_>>(),
                 "overlap": overlap,
-            })
+            });
+            (overlap, last_t, v)
         })
         .collect();
+    peer_rows.sort_by(|a, b| (b.0, b.1.as_str()).cmp(&(a.0, a.1.as_str())));
+    let other_sessions: Vec<Value> = peer_rows
+        .into_iter()
+        .take(OTHER_SESSIONS_CAP)
+        .map(|(_, _, v)| v)
+        .collect();
 
-    // Wrap reminders inspect ALL touched open questions & written running works (never dropped by focus cap).
-    let mut wrap = Vec::new();
-    if let Some(s) = current {
-        for qid in &touched_ids {
-            if let Some(q) = g.get(qid).filter(|r| r.kind == "Question" && r.status == "open") {
-                if q.positions.is_empty() {
-                    wrap.push(format!("질문 `{}`에 현재 입장(position)이 없습니다", q.id));
-                } else if let Some(newer) = g.stale_date(q) {
-                    wrap.push(format!("질문 `{}`의 입장이 최신 결과({newer})보다 오래되었습니다", q.id));
-                }
-            }
-        }
-        for wid in s.ids("write") {
-            if let Some(w) = g.get(&wid).filter(|r| r.kind == "Work" && r.status == "running" && r.outcomes.is_empty()) {
-                wrap.push(format!("진행 중인 작업 `{}`에 아직 outcome이 없습니다", w.id));
-            }
-        }
-    }
-
-    let primary = detail_ids.first().map(|s| s.as_str());
-    let (milestones_scope, milestones) = build_milestones(g, primary, &written_set);
-    let key_claims = build_key_claims(g, primary, &written_set);
+    let wrap = build_wrap(g, current, &touched_ids);
+    let (milestones_scope, milestones) = build_milestones(g, primary, &written_set, compact);
+    let key_claims = build_key_claims(g, primary, &written_set, compact);
+    let refuted_claims = build_refuted_claims(g, primary, &written_set, compact);
+    let recent_decisions = build_recent_decisions(g, primary, compact);
+    let project_pending_cap = if compact && has_focus { 4 } else { PENDING_CAP };
     let project_pending: Vec<Value> = g
         .records
         .values()
-        .filter(|r| r.kind == "Decision" && r.status == "pending" && in_open_branch(g, r))
-        .take(PENDING_CAP)
+        .filter(|r| {
+            r.kind == "Decision"
+                && r.status == "pending"
+                && in_open_branch(g, r)
+                && !(compact && has_focus && focus_pending_ids.contains(&r.id))
+        })
+        .take(project_pending_cap)
         .map(decision_brief)
         .collect();
 
-    // Put lightweight compass fields first and heavier `roots`/`focus` last.
     let mut m = Map::new();
-    m.insert("graph".into(), json!({
-        "path": g.path,
-        "project": g.project,
-        "counts": counts,
-        "latest_date": g.latest_date(),
-    }));
-    m.insert("session".into(), json!(current.map(|s| json!({
-        "mode": "on",
-        "short": s.key.short(),
-        "agent": s.current().map(|n| n.agent.name()),
-        "question": s.question(),
-        "primary_focus": primary,
-    }))));
+    m.insert(
+        "graph".into(),
+        json!({
+            "path": g.path,
+            "project": cut(&g.project, 120),
+            "counts": counts,
+            "latest_date": g.latest_date(),
+        }),
+    );
+    m.insert(
+        "session".into(),
+        json!(current.map(|s| json!({
+            "mode": "on",
+            "short": s.key.short(),
+            "agent": s.current().map(|n| n.agent.name()),
+            "question": s.question(),
+            "primary_focus": primary,
+        }))),
+    );
     m.insert("wrap".into(), Value::Array(wrap.into_iter().map(Value::String).collect()));
     m.insert("milestones_scope".into(), json!(milestones_scope));
     m.insert("milestones".into(), Value::Array(milestones));
     m.insert("key_claims".into(), Value::Array(key_claims));
+    if !refuted_claims.is_empty() {
+        m.insert("refuted_claims".into(), Value::Array(refuted_claims));
+    }
+    if !recent_decisions.is_empty() {
+        m.insert("recent_decisions".into(), Value::Array(recent_decisions));
+    }
     m.insert("project_pending".into(), Value::Array(project_pending));
     m.insert("other_sessions".into(), Value::Array(other_sessions));
     if !compact {
@@ -891,13 +1443,24 @@ pub fn build_opts(g: &Graph, current: Option<&Session>, compact: bool) -> Value 
     m.insert("roots".into(), Value::Array(roots));
     m.insert("session_writes".into(), Value::Array(session_writes));
     m.insert("focus".into(), Value::Array(focus));
-    let mut root = Value::Object(m);
-    enforce_budget(g, &mut root, if compact { WHERE_COMPACT_BUDGET } else { WHERE_JSON_BUDGET });
-    root
-}
 
-pub fn build(g: &Graph, current: Option<&Session>) -> Value {
-    build_opts(g, current, false)
+    let ctx = TrimContext {
+        focus_siblings_total,
+        focus_children_total,
+        focus_pending_total,
+        focus_path_total,
+        root_children_totals,
+        has_focus,
+        compact,
+    };
+    let mut root = Value::Object(m);
+    enforce_budget(
+        g,
+        &mut root,
+        &ctx,
+        if compact { WHERE_COMPACT_BUDGET } else { WHERE_JSON_BUDGET },
+    );
+    root
 }
 
 pub fn render_text(g: &Graph, current: Option<&Session>) -> String {
@@ -908,15 +1471,23 @@ pub fn render_text(g: &Graph, current: Option<&Session>) -> String {
         None => out.push(format!("현재 위치 — {proj} (연구 모드 꺼짐)")),
     }
 
+    let written_ids: Vec<String> = current.map(|s| s.ids("write")).unwrap_or_default();
+    let written_set: HashSet<&str> = written_ids.iter().map(String::as_str).collect();
     let focus_info = current.map(|s| session_focus(g, s));
     let active_ids: Vec<String> = focus_info.as_ref().map(|f| f.active.clone()).unwrap_or_default();
+    let touched_ids: Vec<String> = focus_info.as_ref().map(|f| f.touched.clone()).unwrap_or_default();
+
     if active_ids.is_empty() {
         out.push("이 대화의 초점 질문이 아직 지정되지 않았습니다.".to_string());
         for r in g.roots() {
-            let pos = r.position().map_or_else(|| "입장 없음".to_string(), |p| format!("{} {}", p.at, first_sentence(&p.text, 90)));
+            let pos = r
+                .position()
+                .map_or_else(|| "입장 없음".to_string(), |p| format!("{} {}", p.at, first_sentence(&p.text, 90)));
             out.push(format!("- 루트 {} [{}] {} — {pos}", label(r), r.status, cut(&r.text, 80)));
             for c in g.children(&r.id) {
-                let cp = c.position().map_or_else(|| "입장 없음".to_string(), |p| format!("{} {}", p.at, first_sentence(&p.text, 80)));
+                let cp = c
+                    .position()
+                    .map_or_else(|| "입장 없음".to_string(), |p| format!("{} {}", p.at, first_sentence(&p.text, 80)));
                 let stale = if g.stale_date(c).is_some() { " [낡음]" } else { "" };
                 out.push(format!("  - {} [{}]{stale} {cp}", label(c), c.status));
             }
@@ -931,16 +1502,32 @@ pub fn render_text(g: &Graph, current: Option<&Session>) -> String {
             out.push(format!("\n### 경로: {}", crumbs.join(" › ")));
             for q in &path {
                 let stale = if g.stale_date(q).is_some() { " [낡음]" } else { "" };
-                let pos = q.position().map_or_else(|| "입장 없음".to_string(), |p| format!("{} 입장{stale}: {}", p.at, first_sentence(&p.text, 100)));
+                let pos = q
+                    .position()
+                    .map_or_else(|| "입장 없음".to_string(), |p| format!("{} 입장{stale}: {}", p.at, first_sentence(&p.text, 100)));
                 out.push(format!("- {} [{}] {} ({pos})", label(q), q.status, cut(&q.text, 90)));
             }
             let sibs = g.siblings(qid);
             if !sibs.is_empty() {
-                let s_line: Vec<String> = sibs.iter().take(SIBLINGS_CAP).map(|q| format!("{} [{}]", label(q), q.status)).collect();
+                let s_line: Vec<String> = sibs
+                    .iter()
+                    .take(SIBLINGS_CAP)
+                    .map(|q| format!("{} [{}]", label(q), q.status))
+                    .collect();
                 out.push(format!("형제 갈래: {}", s_line.join(" · ")));
             }
             let rs = g.under(qid);
-            for w in rs.iter().filter(|r| r.kind == "Work" && matches!(r.status.as_str(), "running" | "planned")).take(FOCUS_WORK_CAP) {
+            let running_works = select_active_works(
+                rs.iter().copied().filter(|r| r.kind == "Work" && r.status == "running"),
+                FOCUS_WORK_CAP,
+                &written_set,
+            );
+            let planned_works = select_active_works(
+                rs.iter().copied().filter(|r| r.kind == "Work" && r.status == "planned"),
+                FOCUS_WORK_CAP,
+                &written_set,
+            );
+            for w in running_works.into_iter().chain(planned_works) {
                 out.push(format!("- 작업 {} [{}] {}", label(w), w.status, w.text));
                 if let Some(n) = &w.need {
                     out.push(format!("  need: {n}"));
@@ -957,13 +1544,21 @@ pub fn render_text(g: &Graph, current: Option<&Session>) -> String {
 
     if let (Some(s), Some(fi)) = (current, focus_info.as_ref()) {
         let shown: HashSet<&str> = active_ids.iter().take(FOCUS_DETAIL_CAP).map(String::as_str).collect();
-        let rest: Vec<String> = fi.touched.iter().filter(|q| !shown.contains(q.as_str())).map(|q| format!("`{q}`")).collect();
+        let rest: Vec<String> = fi
+            .touched
+            .iter()
+            .filter(|q| !shown.contains(q.as_str()))
+            .map(|q| format!("`{q}`"))
+            .collect();
         if !rest.is_empty() {
             out.push(format!("\n이전에 다룬 질문: {}", rest.join(", ")));
         }
         let browsed = browsed_questions(g, s, fi);
         if !browsed.is_empty() {
-            out.push(format!("\n훑어본 곳(read): {}", browsed.iter().map(|q| format!("`{q}`")).collect::<Vec<_>>().join(", ")));
+            out.push(format!(
+                "\n훑어본 곳(read): {}",
+                browsed.iter().map(|q| format!("`{q}`")).collect::<Vec<_>>().join(", ")
+            ));
         }
     }
 
@@ -975,24 +1570,29 @@ pub fn render_text(g: &Graph, current: Option<&Session>) -> String {
         out.push("\n함께 켜진 다른 대화:".to_string());
         for o in others {
             let qs = session_focus(g, &o).active;
-            let where_str = if qs.is_empty() { "질문 미지정".to_string() } else { qs.iter().take(3).map(|q| format!("`{q}`")).collect::<Vec<_>>().join(", ") };
-            out.push(format!("- 대화 {} ({}) — {where_str}", o.key.short(), o.current().map_or("?", |n| n.agent.name())));
+            let where_str = if qs.is_empty() {
+                "질문 미지정".to_string()
+            } else {
+                qs.iter().take(3).map(|q| format!("`{q}`")).collect::<Vec<_>>().join(", ")
+            };
+            out.push(format!(
+                "- 대화 {} ({}) — {where_str}",
+                o.key.short(),
+                o.current().map_or("?", |n| n.agent.name())
+            ));
         }
     }
 
-    let v = build(g, current);
-    if let Some(wraps) = v["wrap"].as_array().filter(|a| !a.is_empty()) {
+    let wraps = build_wrap(g, current, &touched_ids);
+    if !wraps.is_empty() {
         out.push("\n마무리 확인(wrap):".to_string());
-        for w in wraps.iter().filter_map(Value::as_str) {
+        for w in wraps {
             out.push(format!("- {w}"));
         }
     }
     out.join("\n")
 }
 
-/// Concise lines describing other active (<=48h) research sessions on the same graph, sorted with
-/// overlapping peers first and marking `[겹침]` whenever a peer touches any non-root branch in
-/// `focus_qs` (or its ancestors/descendants).
 pub fn active_other_sessions(g: &Graph, current_key: Option<&Key>, focus_qs: &[String]) -> Vec<String> {
     let has_non_root = focus_qs.iter().any(|q| g.get(q).is_some_and(|r| r.under.is_some()));
     let mut scope: HashSet<String> = HashSet::new();
@@ -1026,7 +1626,10 @@ pub fn active_other_sessions(g: &Graph, current_key: Option<&Key>, focus_qs: &[S
                     .join(", ")
             };
             let tag = if overlap { " [겹침]" } else { "" };
-            (overlap, format!("- 대화 {} ({}){tag} — {where_str}", o.key.short(), o.current().map_or("?", |n| n.agent.name())))
+            (
+                overlap,
+                format!("- 대화 {} ({}){tag} — {where_str}", o.key.short(), o.current().map_or("?", |n| n.agent.name())),
+            )
         })
         .collect();
     rows.sort_by_key(|(overlap, _)| !*overlap);

@@ -186,7 +186,6 @@ class WhereTest(ProjectCase):
         self.assertEqual(d3["focus"][0]["question"], "root-q")
 
     def test_where_compact_in_session_and_hard_byte_caps_with_newest_recent_done(self):
-        # Build a heavy Korean + multi-root graph that forces Pass 2..6 budget trimming.
         lines = [{"schema": "research-graph/v3", "project": "heavy"}]
         for r_idx in range(30):
             rid = f"root-{r_idx}"
@@ -229,22 +228,284 @@ class WhereTest(ProjectCase):
         self.assertEqual(full_r.returncode, 0, full_r.stderr)
         self.assertLessEqual(len(full_r.stdout.encode("utf-8")), 20_000, f"full exceeded 20KB: {len(full_r.stdout.encode())}B")
         full = json.loads(full_r.stdout)
-        # Pass 2 keeps the 2 NEWEST done works (done-w4, done-w5), never the oldest 2 (done-w0, done-w1)!
         rd_ids = [w["id"] for w in full["focus"][0]["recent_done"]]
         self.assertIn("done-w5", rd_ids)
         self.assertNotIn("done-w0", rd_ids)
-        self.assertEqual(rd_ids, sorted(rd_ids))  # chronological oldest -> newest
+        self.assertEqual(rd_ids, sorted(rd_ids))
         w5 = next(w for w in full["focus"][0]["recent_done"] if w["id"] == "done-w5")
         self.assertTrue(w5.get("in_session"))
 
         comp_r = self.rgraph("where", "--json", "--compact", session=A)
         self.assertEqual(comp_r.returncode, 0, comp_r.stderr)
-        self.assertLessEqual(len(comp_r.stdout.encode("utf-8")), 11_000, f"compact exceeded 11KB: {len(comp_r.stdout.encode())}B")
+        self.assertLessEqual(len(comp_r.stdout.encode("utf-8")), 9_000, f"compact exceeded 9KB: {len(comp_r.stdout.encode())}B")
         comp = json.loads(comp_r.stdout)
         self.assertNotIn("session_written_ids", comp)
         self.assertNotIn("claims", comp["focus"][0])
         self.assertLessEqual(len(comp["session_writes"]), 4)
         self.assertTrue(any(m["id"] == "done-w5" and m.get("in_session") for m in comp["milestones"]))
+        self.assertEqual(
+            comp["focus"][0].get("siblings_omitted", 0),
+            19 - len(comp["focus"][0]["siblings"]),
+        )
+
+    def test_compact_preserves_balanced_milestones_newest_running_refs_and_epistemic_fields(self):
+        self.rgraph("add", "claim", "dead-end", "--title", "기각 가설", "--text", "단일 센서만으로 충분하다.",
+                    "--under", "data-q", "--status", "refuted")
+        self.turn_on(A, "data-q")
+        light = json.loads(self.rgraph("where", "--json", "--compact", session=A).stdout)
+        self.assertEqual([c["id"] for c in light["key_claims"]], ["stations-beat-satellite"])
+        self.assertEqual([c["id"] for c in light.get("refuted_claims", [])], ["dead-end"])
+        self.assertTrue(any(d["id"] == "use-stations" and d.get("why") for d in light.get("recent_decisions", [])))
+
+        lines = [{"schema": "research-graph/v3", "project": "heavy-mixed"}]
+        for r_idx in range(25):
+            lines.append({
+                "id": f"root-{r_idx}", "kind": "Question", "title": f"긴 한국어 최상위 루트 질문 제목 {r_idx}",
+                "text": f"한국어 루트 질문 {r_idx}은 대규모 연구 분기와 비교 조건을 상세하게 다룹니다 " * 2,
+                "status": "open", "at": f"2026-11-{(r_idx % 20) + 1:02d}",
+                "positions": [{"at": "2026-11-25", "text": f"루트 {r_idx} 현재 결론 문장이 길게 들어가 있습니다."}],
+            })
+        lines.append({
+            "id": "focus-q", "kind": "Question", "title": "핵심 초점 질문",
+            "text": "현재 진행 중인 핵심 실험 분기의 병목과 다음 검증 게이트는 무엇인가?", "status": "open",
+            "at": "2026-11-05", "under": "root-15",
+            "positions": [{"at": "2026-11-26", "text": "핵심 초점 질문의 최신 입장 요약 문장이 상세하게 기록되어 있습니다."}],
+        })
+        lines.append({
+            "id": "child-open-q", "kind": "Question", "title": "하위 세부 질문",
+            "text": "하위 세부 실험이 개선되는가?", "status": "open",
+            "at": "2026-11-06", "under": "focus-q",
+        })
+        for s_idx in range(10):
+            lines.append({
+                "id": f"sib-{s_idx}", "kind": "Question", "title": f"긴 한국어 형제 갈래 제목 {s_idx}",
+                "text": f"형제 갈래 {s_idx} 질문 문장입니다 " * 2, "status": "open",
+                "at": f"2026-11-{10 + s_idx:02d}", "under": "root-15",
+                "positions": [{"at": "2026-11-25", "text": f"형제 {s_idx} 결론 요약 문장이 길게 기록되어 있습니다 " * 2}],
+            })
+        for i in range(5):
+            lines.append({
+                "id": f"done-w{i}", "kind": "Work", "title": f"완료 실험 단계 {i}",
+                "text": f"완료 작업 {i} 설명 문장입니다 " * 3, "status": "done",
+                "at": f"2026-11-{10 + i:02d}", "under": "focus-q",
+                "ref": [f"logs/done-{i}.md"],
+                "outcomes": [
+                    {"at": f"2026-11-{10 + i:02d}", "text": f"완료 {i} 결과 {j}: 평균 오차 1.{i}{j} 달성 " * 2}
+                    for j in range(3)
+                ],
+            })
+        lines.append({
+            "id": "run-w0", "kind": "Work", "title": "세션 수정 오래된 진행 작업",
+            "text": "초기에 시작했지만 이 세션에서 갱신한 진행 작업입니다 " * 2, "status": "running",
+            "at": "2026-11-01", "under": "focus-q",
+            "need": "세션 수정 작업 검증 필요 " * 2, "expect": "기준 통과 확인 " * 2,
+            "ref": ["logs/run-0.md"],
+        })
+        lines.append({
+            "id": "run-w1", "kind": "Work", "title": "최신 결과 붙은 초기 진행 작업",
+            "text": "11월 초에 시작했지만 가장 최근 결과가 기록된 진행 작업입니다 " * 2, "status": "running",
+            "at": "2026-11-02", "under": "focus-q",
+            "need": "최신 결과 기반 확인 " * 2, "expect": "성능 개선 유지 " * 2,
+            "outcomes": [{"at": "2026-11-29", "text": "11월 29일 최신 중간 결과 오차 0.8 달성 " * 2}],
+            "ref": ["logs/run-1.md"],
+        })
+        for i in range(2, 6):
+            lines.append({
+                "id": f"run-w{i}", "kind": "Work", "title": f"중간 생성 진행 작업 {i}",
+                "text": f"중간에 생성된 진행 실험 {i} " * 3, "status": "running",
+                "at": f"2026-11-{10 + i:02d}", "under": "focus-q",
+                "need": f"진행 {i} 검증 필요 " * 2, "expect": f"기준 {i} 통과 " * 2,
+                "ref": [f"logs/run-{i}.md"],
+            })
+        for i in range(5):
+            lines.append({
+                "id": f"plan-w{i}", "kind": "Work", "title": f"예정 게이트 {i}",
+                "text": f"다음 예정 작업 {i} 상세 설명 " * 3, "status": "planned",
+                "at": f"2026-11-{20 + i:02d}", "under": "focus-q",
+                "need": f"예정 {i} 확인 조건 " * 2, "expect": f"목표 {i} 달성 기준 " * 2,
+            })
+        for i in range(6):
+            lines.append({
+                "id": f"claim-k{i}", "kind": "Claim", "title": f"핵심 주장 {i}",
+                "text": f"핵심 주장 {i}의 상세 한국어 설명 문장입니다 " * 3, "status": "supported",
+                "at": f"2026-11-{15 + i:02d}", "under": "focus-q",
+            })
+        for i in range(5):
+            lines.append({
+                "id": f"pend-k{i}", "kind": "Decision", "title": f"대기 결정 {i}",
+                "text": f"초점 분기 대기 결정 {i} 상세 설명입니다 " * 3, "status": "pending",
+                "at": f"2026-11-{20 + i:02d}", "under": "focus-q",
+            })
+        lines.append({
+            "id": "desc-run", "kind": "Work", "title": "하위 진행 실험",
+            "text": "하위 질문에서 돌고 있는 작업.", "status": "running",
+            "at": "2026-11-28", "under": "child-open-q",
+        })
+        self.graph_path().write_text("\n".join(json.dumps(x, ensure_ascii=False) for x in lines) + "\n")
+
+        self.turn_on(A, "focus-q")
+        set_r = self.rgraph("set", "run-w0", "--need", "이 세션에서 갱신한 검증", session=A)
+        self.assertEqual(set_r.returncode, 0, set_r.stderr)
+        comp_r = self.rgraph("where", "--json", "--compact", session=A)
+        self.assertEqual(comp_r.returncode, 0, comp_r.stderr)
+        self.assertLessEqual(len(comp_r.stdout.encode("utf-8")), 9_000, f"mixed compact exceeded 9KB: {len(comp_r.stdout.encode())}B")
+        comp = json.loads(comp_r.stdout)
+        self.assertIn("omitted", comp)
+        self.assertEqual(comp["roots"][0]["id"], "root-15")
+        m_statuses = {m["status"] for m in comp["milestones"]}
+        self.assertEqual(m_statuses, {"done", "running", "planned"}, comp["milestones"])
+        m_ids = [m["id"] for m in comp["milestones"]]
+        self.assertIn("done-w4", m_ids)
+        self.assertIn("run-w0", m_ids)
+        self.assertIn("run-w1", m_ids)
+        self.assertIn("plan-w4", m_ids)
+        f0_run_ids = [w["id"] for w in comp["focus"][0]["running"]]
+        self.assertIn("run-w0", f0_run_ids)
+        self.assertIn("run-w1", f0_run_ids)
+        self.assertEqual([w["id"] for w in comp["focus"][0]["planned"]][-1], "plan-w4")
+        self.assertEqual(comp["focus"][0]["recent_done"][-1]["ref"], ["logs/done-4.md"])
+        self.assertEqual(comp["focus"][0].get("siblings_omitted", 0), 10 - len(comp["focus"][0]["siblings"]))
+        self.assertNotIn("pend-k0", [d["id"] for d in comp["project_pending"]])
+
+        full_r = self.rgraph("where", "--json", session=A)
+        self.assertEqual(full_r.returncode, 0, full_r.stderr)
+        self.assertLessEqual(len(full_r.stdout.encode("utf-8")), 20_000)
+        full = json.loads(full_r.stdout)
+        for m in full["milestones"]:
+            self.assertIn("summary", m)
+
+    def test_deep_korean_path_and_many_pending_trigger_trim_and_preserve_overlap(self):
+        lines = [{"schema": "research-graph/v3", "project": "deep-chain"}]
+        for depth in range(20):
+            rec = {
+                "id": f"q-{depth}", "kind": "Question", "title": f"깊은 한국어 계층 질문 단계 {depth}",
+                "text": f"한국어 깊은 계층 질문 {depth}은 긴 설명과 비교 항목을 담고 있습니다 " * 3,
+                "status": "open", "at": f"2026-11-{depth + 1:02d}",
+                "positions": [{"at": "2026-11-25", "text": f"단계 {depth}의 현재 결론은 매우 길고 상세한 한국어 문장입니다 " * 3}],
+            }
+            if depth > 0:
+                rec["under"] = f"q-{depth - 1}"
+            lines.append(rec)
+        for i in range(8):
+            lines.append({
+                "id": f"pend-{i}", "kind": "Decision", "title": f"대기 결정 {i}",
+                "text": f"대기 중인 분기 선택 {i}은 여러 조건과 비용을 비교합니다 " * 3,
+                "status": "pending", "at": f"2026-11-{10 + i:02d}", "under": "q-19",
+            })
+        for i in range(4):
+            lines.append({
+                "id": f"deep-run-{i}", "kind": "Work", "title": f"말단 진행 실험 {i}",
+                "text": f"말단 질문에서 수행 중인 실험 {i} 상세 설명입니다 " * 3, "status": "running",
+                "at": f"2026-11-{15 + i:02d}", "under": "q-19",
+                "need": f"말단 검증 {i} 필요 조건 " * 2, "expect": f"목표 기준 {i} 충족 " * 2,
+            })
+        for i in range(4):
+            lines.append({
+                "id": f"deep-done-{i}", "kind": "Work", "title": f"말단 완료 실험 {i}",
+                "text": f"말단 완료 실험 {i} 상세 설명입니다 " * 3, "status": "done",
+                "at": f"2026-11-{10 + i:02d}", "under": "q-19",
+                "outcomes": [{"at": f"2026-11-{10 + i:02d}", "text": f"말단 결과 {i}: 평균 오차 0.{i} 달성 " * 3}],
+            })
+        for i in range(6):
+            lines.append({
+                "id": f"deep-sib-{i}", "kind": "Question", "title": f"말단 형제 갈래 {i}",
+                "text": f"말단 형제 질문 {i} 설명 문장 " * 2, "status": "open",
+                "at": f"2026-11-{10 + i:02d}", "under": "q-18",
+                "positions": [{"at": "2026-11-25", "text": f"말단 형제 {i} 현재 입장 문장입니다 " * 2}],
+            })
+        self.graph_path().write_text("\n".join(json.dumps(x, ensure_ascii=False) for x in lines) + "\n")
+
+        self.turn_on(A, "q-19")
+        kb = self.turn_on(B, "q-19", minutes_ago=5)
+        for i in range(7):
+            self.turn_on(f"cccccccc-0000-4000-8000-00000000000{i}", "q-0", minutes_ago=10 + i)
+
+        for flags, limit in [(("where", "--json"), 20_000), (("where", "--json", "--compact"), 9_000)]:
+            r = self.rgraph(*flags, session=A)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertLessEqual(len(r.stdout.encode("utf-8")), limit, f"{flags} exceeded {limit}B: {len(r.stdout.encode())}B")
+            data = json.loads(r.stdout)
+            self.assertIn("omitted", data)
+            f0 = data["focus"][0]
+            self.assertEqual(f0["path"][-1]["id"], "q-19")
+            self.assertGreater(f0.get("path_omitted", 0), 0)
+            self.assertEqual(f0["path_omitted"], 20 - len(f0["path"]))
+            self.assertEqual(f0.get("pending_omitted", 0), 8 - len(f0["pending_decisions"]))
+            self.assertTrue(data["other_sessions"])
+            self.assertEqual(data["other_sessions"][0]["short"], short(kb))
+            self.assertTrue(data["other_sessions"][0]["overlap"])
+
+    def test_oversized_id_and_project_label_respect_caps_and_preserve_shape(self):
+        big_proj = "p" * 21_000
+        self.graph_path().write_text(
+            "\n".join([
+                json.dumps({"schema": "research-graph/v3", "project": big_proj}),
+                json.dumps({"id": "root-q", "kind": "Question", "title": "루트", "text": "루트 질문?", "status": "open", "at": "2026-11-01"}),
+            ]) + "\n"
+        )
+        self.turn_on(A, "root-q")
+        for flags, limit in [(("where", "--json"), 20_000), (("where", "--json", "--compact"), 9_000)]:
+            r = self.rgraph(*flags, session=A)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertLessEqual(len(r.stdout.encode("utf-8")), limit)
+            d = json.loads(r.stdout)
+            self.assertEqual(d["roots"][0]["id"], "root-q")
+            self.assertEqual(d["focus"][0]["question"], "root-q")
+
+        huge_id = "q-" + ("a" * 10_000)
+        self.graph_path().write_text(
+            "\n".join([
+                json.dumps({"schema": "research-graph/v3", "project": "huge-id"}),
+                json.dumps({"id": huge_id, "kind": "Question", "title": "거대 식별자", "text": "질문?", "status": "open", "at": "2026-11-01"}),
+            ]) + "\n"
+        )
+        self.turn_on(A, huge_id)
+        for flags, limit in [(("where", "--json"), 20_000), (("where", "--json", "--compact"), 9_000)]:
+            r = self.rgraph(*flags, session=A)
+            self.assertEqual(r.returncode, 0, r.stderr)
+            self.assertLessEqual(len(r.stdout.encode("utf-8")), limit)
+            d = json.loads(r.stdout)
+            for key_name in ("graph", "session", "focus", "roots", "milestones", "wrap"):
+                self.assertIn(key_name, d)
+
+    def test_where_text_mode_never_hides_running_works_behind_newer_planned_works(self):
+        self.rgraph("add", "work", "old-run-1", "--title", "오래된 진행 1", "--text", "진행 1.",
+                    "--under", "data-q", "--status", "running", "--at", "2026-11-01")
+        for i in range(5):
+            self.rgraph("add", "work", f"new-plan-{i}", "--title", f"새 예정 {i}", "--text", f"예정 {i}.",
+                        "--under", "data-q", "--status", "planned", "--at", f"2026-11-{20 + i:02d}")
+        self.turn_on(A, "data-q")
+        txt = self.rgraph("where", session=A).stdout
+        self.assertIn("(`old-run-1`) [running]", txt)
+        self.assertIn("`fetch-more-stations` [running]", txt)
+        self.assertIn("(`new-plan-4`) [planned]", txt)
+
+    def test_focus_scope_blocks_open_grandchild_under_parked_intermediate(self):
+        self.rgraph("add", "question", "mid-parked", "--title", "보류 중간 질문", "--text", "보류된 중간 경로인가?",
+                    "--under", "root-q", "--status", "parked")
+        self.rgraph("add", "question", "grandchild-open", "--title", "열린 손자 질문", "--text", "보류 아래 열린 질문인가?",
+                    "--under", "mid-parked", "--status", "open")
+        self.rgraph("add", "work", "leaked-w", "--title", "새면 안 되는 작업", "--text", "보류 아래 작업.",
+                    "--under", "grandchild-open", "--status", "running")
+        self.rgraph("add", "claim", "leaked-c", "--title", "새면 안 되는 주장", "--text", "보류 아래 주장.",
+                    "--under", "grandchild-open", "--status", "supported")
+        self.rgraph("add", "claim", "leaked-rc", "--title", "새면 안 되는 기각", "--text", "보류 아래 기각.",
+                    "--under", "grandchild-open", "--status", "refuted")
+        self.rgraph("add", "decision", "leaked-d", "--title", "새면 안 되는 결정", "--text", "보류 아래 결정.",
+                    "--under", "grandchild-open", "--status", "made", "--why", "보류 분기 근거")
+
+        self.turn_on(A, "root-q")
+        d = json.loads(self.rgraph("where", "--json", "--compact", session=A).stdout)
+        self.assertNotIn("leaked-w", [m["id"] for m in d["milestones"]])
+        self.assertNotIn("leaked-c", [c["id"] for c in d["key_claims"]])
+        self.assertNotIn("leaked-rc", [c["id"] for c in d.get("refuted_claims", [])])
+        self.assertNotIn("leaked-d", [x["id"] for x in d.get("recent_decisions", [])])
+        self.assertIn("fetch-more-stations", [m["id"] for m in d["milestones"]])
+
+        self.rgraph("on", "mid-parked", session=A)
+        d_parked = json.loads(self.rgraph("where", "--json", "--compact", session=A).stdout)
+        self.assertEqual(d_parked["focus"][0]["question"], "mid-parked")
+        self.assertIn("leaked-w", [m["id"] for m in d_parked["milestones"]])
 
     def graph_path(self):
         from pathlib import Path

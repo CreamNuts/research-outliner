@@ -99,13 +99,15 @@ class SkillTest(unittest.TestCase):
         self.assertIn("Never invent or derive a number", where)
         self.assertIn("집계 방식 미확인", where)
         self.assertIn("where.json", where)
+        self.assertIn("file-reading tool", where)
         self.assertIn("750px", where)
         self.assertIn("html_render", where)
         explain = (ROOT / "skills" / "research-explain" / "SKILL.md").read_text()
         self.assertIn("rgraph where --json --compact", explain)
         for marker in ("STEP 1", "STEP 2", "STEP 3", "STEP 4", "--success", "--info", "--destructive",
                        "--accent", "--warning", "html_preview", "width=390", "html_render",
-                       "Rule 2 ALWAYS overrides Rule 4", "var(--success,", "미측정", "집계 방식 미확인", "where.json"):
+                       "Rule 2 ALWAYS overrides Rule 4", "No Naked Metaphors", "무엇을:", "누가 정함:",
+                       "file-reading tool", "var(--success,", "미측정", "집계 방식 미확인", "where.json"):
             self.assertIn(marker, explain)
         imp = (ROOT / "skills" / "research-import" / "SKILL.md").read_text()
         self.assertNotIn("v1", imp)

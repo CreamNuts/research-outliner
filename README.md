@@ -74,7 +74,7 @@ codex plugin add research@rgraph
 
 - **Graph over flat memory.** Flat `MEMORY.md` files mix debug traces with conclusions until nobody trusts them. Restricting `graph.jsonl` to four typed records keeps diffs small and lets tools detect stale positions, refuted claims, and open gates mechanically.
 - **CLI-only writes with safe edits.** Letting agents edit JSONL directly invites silent corruption and lost lines. `rgraph` validates every mutation under a file lock, refuses writes on broken files, and supports in-place `outcome --amend --expect-hash` while archiving replaced text into `detail`.
-- **Hard byte budgets everywhere.** Compaction/takeover hooks cap at `9 KB` and `where --json --compact` caps at `11 KB`, so large multi-month research graphs never blow up context windows or shell outputs.
+- **Hard byte budgets everywhere.** Compaction/takeover hooks and `where --json --compact` both cap at `9 KB`, so large multi-month research graphs never blow up context windows or shell outputs.
 
 ## Docs
 
@@ -92,7 +92,7 @@ codex plugin add research@rgraph
 | `rgraph init <root-id> --title "…" --text "…" --project <name>` | Initialize `research/graph.jsonl` |
 | `rgraph on [q]` / `rgraph off` / `rgraph rules` | Toggle research mode or print rules read-only |
 | `rgraph outline` / `scope <q>` / `show <id>…` / `brief [q]` | Tree map, branch scope, record details (`#N [hash]`), and read-only digest |
-| `rgraph where [--json [--compact]]` | Session compass JSON (hard `11 KB` compact / `20 KB` full) |
+| `rgraph where [--json [--compact]]` | Session compass JSON (hard `9 KB` compact / `20 KB` full) |
 | `rgraph add <question\|claim\|work\|decision> <id> …` | Add a validated record |
 | `rgraph outcome <work> "…" [--amend N --expect-hash H]` | Append or safely amend a dated outcome |
 | `rgraph position <question> "…"` | Update current stance on a question |

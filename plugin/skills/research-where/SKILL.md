@@ -21,8 +21,9 @@ printed nothing or `command not found`, run it yourself now with your shell tool
 
 The plugin root is the folder two levels above this file (`<plugin root>/skills/research-where/SKILL.md`).
 Never pipe `rgraph where --json` through `head` or `tail` (truncating JSON breaks parsing). If your shell still
-truncates stdout, redirect to `<graph dir>/.graph/where.json` and read that file directly; use `rgraph show <id>` or
-`rgraph scope <qid>` when you need full details on a single record.
+truncates stdout, redirect to a per-invocation file such as `<graph dir>/.graph/where.json` (or `where-<short>.json`
+using the session short id when another session is active) and read it with your file-reading tool (never `cat` in
+shell); use `rgraph show <id>` or `rgraph scope <qid>` when you need full details on a single record.
 
 ## Goal
 
@@ -31,7 +32,7 @@ Answer one question in **5 seconds without scrolling**: **"프로젝트 전체�
 Combine two sources:
 1. **Deterministic graph state** from `rgraph where --json --compact` (or full `rgraph where --json`):
    - First check whether the output is valid JSON or a CLI error:
-     - **Valid JSON with `session != null`:** read `focus` (up to 2 detailed focus branches, `focus[0]` = primary focus), `touched_questions` (older/closed branches touched in this session), `milestones` + `milestones_scope`, `key_claims`, `in_session: true` markers on nodes/milestones/claims written in this session (plus `session_written_ids` / `session_writes` in full mode), `browsed`, `other_sessions`, `wrap`, `project_pending`, `roots`, and `omitted` (if anything was trimmed for budget).
+     - **Valid JSON with `session != null`:** read `focus[0]` (primary focus; compact emits 1 detailed focus branch, full emits up to 2), `touched_questions` (older/closed branches touched in this session), `milestones` + `milestones_scope`, `key_claims`, `in_session: true` markers on nodes/milestones/claims written in this session (plus `session_written_ids` / `session_writes` in full mode), `browsed`, `other_sessions`, `wrap`, `project_pending`, `roots`, and `omitted` (if anything was trimmed for budget).
        - `milestones_scope` is `focus` when this conversation has a primary focus question: `milestones` and `key_claims` then come only from `focus[0]`'s open subtree. It is `project` when there is no focus: they come from every open branch (never parked/dropped/settled ones).
      - **Valid JSON with `session: null`:** research mode is off — still draw the dashboard using `roots`/`milestones`/`key_claims` and the current conversation's live direction, and note in a compact footer that research mode is off.
      - **Non-JSON CLI error** (e.g. multiple `graph.jsonl` files, unreadable graph, or no `graph.jsonl` yet): note the exact condition cleanly in a compact footer (do NOT mislabel a CLI error as "research mode off") and draw the session compass from live conversation context.
@@ -53,21 +54,24 @@ Write all labels and summaries in the user's language (default Korean when the u
    - **Root question** in 1 concise line (lead with root `title` + 1-line `text`).
    - **Horizontal milestone stepper** (`✓ → ✓ → ● → ○`) built from `milestones` (already ordered: recent `done`
      oldest→newest, then `running`, then `planned`; plus at most one live unrecorded step). Keep 3–6 crisp
-     nodes with short `title`, status indicator and the node's `summary` cut to a few words — no paragraphs.
+     nodes with short `title`, status indicator and the node's `summary` cut to a few words (if `summary` was
+     omitted under tight budget, show `title` alone) — no paragraphs.
    - When `milestones_scope` is `project`, the nodes come from several branches: put each node's `under_title`
      as a tiny caption and do **not** number them as STEP 1, 2, 3 or describe them as one sequence of stages.
 2. **Pillar / Branch Map (Middle 1)**
-   - Horizontal grid of branches: `focus[0]` and its `siblings` (same level as the primary focus; show `focus[0].path` as a one-line breadcrumb above the grid), or `roots[0].children` when there is no focus. If `focus` has a second entry or `touched_questions` is non-empty, mention them compactly in the breadcrumb or a subtle muted strip.
+   - Horizontal grid of branches: `focus[0]` and its `siblings` (same level as the primary focus; show `focus[0].path` as a one-line breadcrumb above the grid, noting `…` when `path_omitted` is set), or `roots[0].children` when there is no focus. If `touched_questions` is non-empty, mention them compactly in a subtle muted strip.
    - Show at most 6 cards: the focus card first, then the open siblings by latest activity; the rest become one
      muted `+k` chip (including `siblings_omitted` / `children_omitted`).
-   - Each card has strictly 4 tight elements: (a) **short `title`** + status badge (`[낡음]` warning if `stale`), (b) **1-line question**, (c) **1-line current `position`** (or live session goal if active & unrecorded), (d) **tiny bottom mono `id`** tag.
+   - Keep each card tight: (a) **short `title`** + status badge (`[낡음]` warning if `stale`), (b) **1-line current `position`** (on the active focus card, also show its 1-line question `text` or live unrecorded goal; on non-focus siblings without `position`, fall back to `text`), (c) **tiny bottom mono `id`** tag.
    - Visually highlight ONLY the active focus branch(es) (`border-color: var(--accent)`, subtle `--accent-surface` tint); keep other branches visually calm/muted.
    - If `browsed` (read-only visited branches) is non-empty, show them only as a single tiny muted footnote below the grid, never mixed into active focus cards.
 3. **Evidence KPI Strip (Middle 2)**
    - Instead of a verbose 3-column `Tried → Found → Belief` text wall, render **0–4 crisp KPI tiles** in a single horizontal row (wrapping cleanly to 2×2 on mobile): big bold value + 4–8 word label + a tiny source tag.
-     - **Never invent or derive a number.** A tile's value is a number copied verbatim from a recorded
-       outcome `text` (`focus[].running/recent_done[].outcomes[]`, or a `milestones[].summary`), or a
-       `key_claims` support/weaken count. Its source tag names that Work or Claim (`title`, else `id`).
+     - **Never invent or derive a number.** A tile's value MUST be copied verbatim from a recorded
+       outcome `text` (`focus[].running/recent_done[].outcomes[]`) or a `key_claims` support/weaken count —
+       NEVER from `milestones[].summary` (stepper-only) or from any string truncated with `…` (if a
+       descendant milestone lacks local outcome detail, verify via `rgraph show <id>` or skip the tile).
+       Its source tag names that Work or Claim (`title`, else `id`).
      - Fewer than two recorded numbers: show the strongest `key_claims` as tiles with their support/weaken
        counts, or drop the strip entirely. Never fill it from live, unrecorded talk.
      - **First-appearance metric decoding (1-line plain gloss):** the first time a domain metric or acronym appears on a KPI tile (e.g. `MAE`, `F1`, `RMSE`, `latency`), add a concise plain subtitle naming **what is measured, on which split/population, unit, and better direction** (e.g. `평균 절대 오차(°C, 낮을수록 좋음)` — if the graph/log omits the aggregation rule, write `집계 방식 미확인` instead of guessing).
@@ -75,7 +79,7 @@ Write all labels and summaries in the user's language (default Korean when the u
 4. **Next Gate / Open Loops (Bottom — 1 compact block)**
    - Combine only actionable forward-looking items into one tight bottom strip/box:
      - **Next gate / active purpose**: comparison arms & pass/reject criteria (`need` / `expect` of the active `running` or next `planned` Work, plus live unrecorded goal if any).
-     - **`pending_decisions`** of the primary focus waiting on the user (or `project_pending` when there is no focus).
+     - **`pending_decisions`** of the primary focus waiting on the user (or `project_pending` when there is no focus; note `+k` when `pending_omitted` is set).
      - **`other_sessions`** if active (highlight `overlap: true` with a `--warning` pill).
      - **`wrap`** reminders (missing/stale `position`, `running` Work without `outcome`) as a compact 1-line warning footer.
 
