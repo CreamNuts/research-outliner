@@ -194,9 +194,14 @@ fn warnings_opts(g: &Graph, ids: Option<&[String]>, check_title: bool, check_tex
                 .any(|q| g.under(q).iter().any(|u| u.kind == "Work"));
             if r.positions.is_empty() && has_work {
                 out.push(w("하위 작업이 있는 open 질문인데 position 없음".to_string()));
-            } else if let Some(newer) = g.stale_date(r) {
+            } else if let Some(newer) = g.effective_stale_date(r) {
                 let cur = r.position().map_or("", |p| p.at.as_str());
                 out.push(w(format!("하위 최신 결과({newer})가 현재 입장({cur})보다 새로워 position 갱신 필요")));
+            }
+        }
+        for p in &r.refs {
+            if looks_comma_joined_refs(p) {
+                out.push(w(format!("ref에 쉼표로 묶인 경로가 있음: `{p}` (경로마다 `--ref`를 따로 지정하세요)")));
             }
         }
         if r.kind == "Claim" && !g.replaced_by.contains_key(&r.id) {
@@ -223,6 +228,14 @@ fn warnings_opts(g: &Graph, ids: Option<&[String]>, check_title: bool, check_tex
     out
 }
 
+fn looks_comma_joined_refs(raw: &str) -> bool {
+    if !raw.contains(',') {
+        return false;
+    }
+    let parts: Vec<&str> = raw.split(',').map(base::strip).filter(|s| !s.is_empty()).collect();
+    parts.len() >= 2 && parts.iter().all(|p| p.contains('/') || p.contains('.'))
+}
+
 fn stale_newest_date(msg: &str) -> Option<&str> {
     let rest = msg.strip_prefix("하위 최신 결과(")?;
     let (date, _) = rest.split_once(")가 현재 입장(")?;
@@ -234,6 +247,8 @@ fn group_category(msg: &str) -> Option<&'static str> {
         Some("supported인데 supports bears가 없음")
     } else if msg.ends_with("인데 weakens bears가 없음") {
         Some("weakened/refuted인데 weakens bears가 없음")
+    } else if msg.starts_with("ref에 쉼표로 묶인 경로가 있음:") {
+        Some("ref에 쉼표로 묶인 경로")
     } else if msg.starts_with("최근 outcome이 ") && msg.contains("자입니다") {
         Some("최근 outcome 길이 초과(160자)")
     } else if msg.starts_with("최신 position이 ") && msg.contains("자입니다") {

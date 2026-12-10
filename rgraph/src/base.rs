@@ -502,6 +502,13 @@ pub fn minutes_since(iso: Option<&str>) -> f64 {
     }
 }
 
+/// Whole days elapsed from `earlier` to `later` (ISO dates/timestamps), or `None` if unparseable.
+pub fn days_between(earlier: &str, later: &str) -> Option<i64> {
+    let a = parse_iso(earlier)?;
+    let b = parse_iso(later)?;
+    Some(((b - a) / 86_400.0).floor() as i64)
+}
+
 #[cfg(test)]
 mod tests {
     use super::*;
@@ -519,6 +526,10 @@ mod tests {
         assert_eq!(parse_iso("2026-11-18T11:06:40.000042+00:00"), Some(1_795_000_000.000042));
         assert_eq!(parse_iso("2026-11-18T20:06:40+09:00"), Some(1_795_000_000.0));
         assert_eq!(parse_iso("x"), None);
+        assert_eq!(days_between("2026-11-10", "2026-11-10"), Some(0));
+        assert_eq!(days_between("2026-11-10", "2026-11-11"), Some(1));
+        assert_eq!(days_between("2026-11-10", "2026-11-17"), Some(7));
+        assert_eq!(days_between("bad", "2026-11-17"), None);
     }
 
     #[test]

@@ -1,6 +1,6 @@
 {
   "name": "research",
-  "version": "0.0.3",
+  "version": "0.0.4",
   "description": "Research mode for a conversation in Claude Code, Codex or Antigravity: switched on by name with /research:research-start ($research:research-start in Codex, /research-start in Antigravity), backed by research/graph.jsonl and CLI writes, with on-demand session-direction dashboards (research-where) and 4-act visual method/status explainers (research-explain).",
   "license": "MIT OR Apache-2.0"
 }

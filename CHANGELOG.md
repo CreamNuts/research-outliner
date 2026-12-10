@@ -4,6 +4,31 @@ All notable changes to the `research` plugin and `rgraph` CLI are documented in 
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.0.4] - 2026-12-10
+
+Focused on CLI ergonomics, combined stdout budgeting for `rgraph on`/`brief`, atomic claim-to-work evidence linking, and cleaner staleness/budget signals on deep multi-day graphs.
+
+### Added
+
+- **Direct `Claim` evidence flags (`--supported-by` / `--weakened-by`)**: `rgraph add claim` and `rgraph set <claim>` now accept repeatable/comma-separated `--supported-by <work-id>` and `--weakened-by <work-id>` options that atomically attach `supports`/`weakens` `bears` edges onto each referenced `Work`'s latest outcome, validate both records before saving, and log all modified IDs together.
+- **Actionable CLI error & warning hints**: Passing unrecognized `--bears`, `--supports`, or `--weakens` flags to `rgraph add` or `rgraph set` now prints a direct hint pointing to `--supported-by`/`--weakened-by` and `rgraph outcome --amend`, and writing an unlinked `supported`/`weakened`/`refuted` claim emits a concrete follow-up command hint.
+- **Advisory check for comma-joined `ref` entries**: `rgraph check` now warns when a stored `ref` value looks like multiple paths joined with commas (grouped cleanly unless `--all`).
+
+### Changed
+
+- **Combined `9,000 B` stdout budget for `rgraph on` and `rgraph brief` (`ON_BUDGET`)**:
+  - Updated `rgraph/rules.md` to declare `CLI={rgraph}` once (reducing `{rgraph}` expansions from 11 down to 3, saving >1 KB under long plugin installation paths).
+  - `cmd_on` and `cmd_brief` now dynamically budget `rules` + `outline` + `scope`/`project_brief` + active peers strictly within `9,000 B` so long provider paths and mature branches never trigger shell middle-truncation.
+- **Cleaner budget shrinking in `fit()` & `rgraph brief`**:
+  - Added a fair floor-reduction pass (`keep > 1 → 1`) before draining any protected section to zero, so tight multi-focus budgets preserve at least one live row in core sections (`최근 결과`, `최근 결정`) instead of starving them behind multi-item higher-priority sections.
+  - Collapsed zero-item omitted sections into a single grouped `생략됨:` footer line (never emitting orphan `### Heading` blocks with 0 bullets) and interpolated the actual active frontier ID (`rgraph scope <id>`) in `project_brief` instead of a literal `<질문>` placeholder.
+- **7-day ancestor staleness grace (`effective_stale_date`)**: Direct `Work` outcomes still mark their parent `Question` stale immediately (`>= 1` day), while indirect ancestor `Question`s receive a 7-day grace window in `check`, `outline`, `scope`, `where`, and hooks—paired with updated rule #5 guidance in `rules.md`/`rules_compact.md` to prevent daily copy-paste `position` bloat up deep question trees.
+- **Broader Antigravity skill-picker trigger rule**: Updated `plugin/rules/AGENTS.md` to recognize unquoted standalone `$research-*` tokens placed at either the start or end of a user message.
+
+### Fixed
+
+- **Comma-separated `--ref a,b,c` stored as one broken path**: Unified `--ref` handling across `add`, `set`, and `outcome` (`push_refs`) to split comma-joined path lists into distinct deduplicated `ref` entries, while preserving any literal file on disk whose filename genuinely contains a comma.
+
 ## [0.0.3] - 2026-12-09
 
 Focused on visual-skill user experience (`research-where` and `research-explain`) and reliable, truncation-free `rgraph where` snapshots on mature multi-week graphs.

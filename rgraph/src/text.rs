@@ -12,6 +12,8 @@ pub const OUTLINE_BUDGET: usize = 4096;
 pub const SCOPE_BUDGET: usize = 10240;
 pub const ON_SCOPE_BUDGET: usize = 6144;
 pub const ON_BRIEF_BUDGET: usize = 4096;
+/// Combined stdout cap for `rgraph on` and `rgraph brief` so shell tools never mid-truncate them.
+pub const ON_BUDGET: usize = 9000;
 /// Bytes of context a hook injects (fits both Claude Code's 10,000-char inline cap and Codex's
 /// 2,500-token / 10,000-byte cap).
 pub const HOOK_BUDGET: usize = 9000;
@@ -68,7 +70,7 @@ fn counts(g: &Graph, qid: &str) -> String {
 fn stance(g: &Graph, q: &Record, text_limit: usize) -> String {
     match q.position() {
         Some(Dated { at, text }) => {
-            let stale = if g.stale_date(q).is_some() { " [낡음]" } else { "" };
+            let stale = if g.effective_stale_date(q).is_some() { " [낡음]" } else { "" };
             format!("{at} 입장{stale}: {}", first_sentence(text, 120))
         }
         None => format!("입장 없음 — {}", cut(&q.text, text_limit)),
@@ -241,7 +243,7 @@ impl Section {
     }
 
     fn render(&self) -> String {
-        if self.items.is_empty() && self.dropped == 0 {
+        if self.items.is_empty() {
             return String::new();
         }
         let mut lines = vec![format!("### {}", self.title)];
@@ -257,6 +259,19 @@ fn fit(head: &str, sections: &mut [Section], budget: Option<usize>, fallback_cmd
     let render = |sections: &[Section]| {
         let mut parts = vec![head.to_string()];
         parts.extend(sections.iter().map(Section::render));
+        // Group zero-item omitted sections by their follow-up command into one compact footer line
+        // so tight budgets never print orphan `### Heading` blocks with 0 bullets.
+        let mut groups: indexmap::IndexMap<&str, Vec<String>> = indexmap::IndexMap::new();
+        for s in sections.iter().filter(|s| s.items.is_empty() && s.dropped > 0) {
+            groups.entry(s.note.as_str()).or_default().push(format!("{} {}개", s.title, s.dropped));
+        }
+        if !groups.is_empty() {
+            let chunks: Vec<String> = groups
+                .into_iter()
+                .map(|(cmd, names)| format!("{} — {cmd}", names.join(" · ")))
+                .collect();
+            parts.push(format!("생략됨: {}", chunks.join(" | ")));
+        }
         parts.retain(|p| !p.is_empty());
         parts.join("\n\n")
     };
@@ -269,15 +284,23 @@ fn fit(head: &str, sections: &mut [Section], budget: Option<usize>, fallback_cmd
         s.dropped += 1;
         text = render(sections);
     }
-    // Pass 2: if protected floors alone still exceed a tight budget, drain lowest-priority
-    // sections down to 0 (preserving `… N개 더` summaries) before ever byte-cutting mid-row.
+    // Pass 1.5: before draining any protected section to zero, fairly trim sections with `keep > 1`
+    // down to 1 item (lowest priority first) so core sections keep at least one live row each.
+    while size(&text) > budget {
+        let Some(s) = sections.iter_mut().filter(|s| s.items.len() > 1).min_by_key(|s| s.priority) else { break };
+        s.items.pop();
+        s.dropped += 1;
+        text = render(sections);
+    }
+    // Pass 2: if 1-item floors still exceed a tight budget, drain lowest-priority sections down to
+    // 0 (folding them into the compact `생략됨:` footer) before ever byte-cutting mid-row.
     while size(&text) > budget {
         let Some(s) = sections.iter_mut().filter(|s| !s.items.is_empty()).min_by_key(|s| s.priority) else { break };
         s.items.pop();
         s.dropped += 1;
         text = render(sections);
     }
-    // Pass 3: if even empty `… N개 더` stubs overflow, drop lowest-priority stubs cleanly.
+    // Pass 3: if even the compact `생략됨:` footer overflows, drop lowest-priority entries cleanly.
     while size(&text) > budget {
         let Some(s) = sections.iter_mut().filter(|s| s.items.is_empty() && s.dropped > 0).min_by_key(|s| s.priority) else { break };
         s.dropped = 0;
@@ -424,7 +447,7 @@ pub fn scope(g: &Graph, qid: &str, budget: Option<usize>) -> Result<(String, Vec
         if q.positions.len() > 1 {
             head.push(format!("이전 입장 {}개 — rgraph show {}", q.positions.len() - 1, q.id));
         }
-        if let Some(latest) = g.stale_date(q) {
+        if let Some(latest) = g.effective_stale_date(q) {
             head.push(format!("입장 이후의 새 결과 있음 (최신 {latest}) — position 갱신 필요"));
         }
     } else {
@@ -753,16 +776,19 @@ pub fn project_brief(g: &Graph, others: &[String], budget: usize) -> String {
         })
         .collect();
 
+    let frontier_cmd = frontier_top
+        .map_or_else(|| "rgraph scope <질문>".to_string(), |top| format!("rgraph scope {}", top.id));
+
     let mut sections = [
         Section::new("함께 켜진 다른 대화", others.iter().take(4).cloned().collect(), 8, 2, "rgraph where"),
         Section::new("사용자 결정 대기", pending_items, 7, 2, "rgraph where"),
         Section::new("진행 중인 작업", running_items, 6, 2, "rgraph where"),
         Section::new("최근 결과", outcome_items, 4, 2, "rgraph where"),
         Section::new("최근 결정", decided_items, 4, 1, "rgraph where"),
-        Section::new("핵심 참조 파일 (ref)", key_refs, 3, 1, "rgraph scope <질문>"),
-        Section::new("기각된 주장 (재시도 주의)", refuted_items, 3, 1, "rgraph scope <질문>"),
+        Section::new("핵심 참조 파일 (ref)", key_refs, 3, 1, &frontier_cmd),
+        Section::new("기각된 주장 (재시도 주의)", refuted_items, 3, 1, &frontier_cmd),
         Section::new("계획된 작업", planned_items, 2, 0, "rgraph where"),
-        Section::new("활성 최전선 주요 주장", frontier_claim_items, 1, 0, "rgraph scope <질문>"),
+        Section::new("활성 최전선 주요 주장", frontier_claim_items, 1, 0, &frontier_cmd),
     ];
     sections[0].dropped = others.len().saturating_sub(4);
     sections[1].dropped = pending.len().saturating_sub(6);

@@ -258,7 +258,7 @@ fn maybe_pulse(a: &Active, g: &Graph, agent: Agent, rgraph: &str, max_budget: us
     let mut stale_open = 0usize;
     for qid in &focus.touched {
         if let Some(q) = g.get(qid).filter(|r| r.kind == "Question" && r.status == "open") {
-            if q.positions.is_empty() || g.stale_date(q).is_some() {
+            if q.positions.is_empty() || g.effective_stale_date(q).is_some() {
                 stale_open += 1;
             }
         }

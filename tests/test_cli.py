@@ -244,6 +244,118 @@ class WriteCommandsTest(ProjectCase):
         writes = [e["ids"] for e in self.log(k) if e["e"] == "write"]
         self.assertEqual(writes, [["clean-outliers"], ["data-q"], ["clean-outliers"], ["clean-outliers"], ["data-q"], ["buy-satellite-license"]])
 
+    def test_add_and_set_claim_supported_by_weakened_by_and_hints(self):
+        k = self.turn_on(SID, "data-q")
+        # 1. `add claim --status supported --supported-by <work>` attaches bears to work's latest outcome atomically
+        r = self.rgraph("add", "claim", "filter-cuts-winter-mae",
+                        "--under", "data-q", "--title", "필터링이 겨울 오차 감소",
+                        "--text", "이상치 필터링이 겨울철 관측 오차를 0.3도 낮춘다.",
+                        "--status", "supported", "--supported-by", "compare-sources", session=SID)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("근거 연결함: Work `compare-sources` outcome #1 → supports `filter-cuts-winter-mae`", r.stdout)
+        self.assertNotIn("supported인데 supports bears가 없음", r.stdout)
+        self.assertEqual(self.log(k)[-1]["ids"], ["filter-cuts-winter-mae", "compare-sources"])
+
+        # 2. `set <claim> --weakened-by <work>` attaches weakens and deduplicates repeats
+        r2 = self.rgraph("set", "filter-cuts-winter-mae", "--status", "weakened",
+                         "--weakened-by", "compare-sources", "--weakened-by", "compare-sources", session=SID)
+        self.assertEqual(r2.returncode, 0, r2.stderr)
+        self.assertIn("근거 연결함: Work `compare-sources` outcome #1 → weakens `filter-cuts-winter-mae`", r2.stdout)
+        lines = [json.loads(x) for x in Path(self.graph).read_text(encoding="utf-8").splitlines()[1:]]
+        work = next(x for x in lines if x["id"] == "compare-sources")
+        bears = work["outcomes"][-1]["bears"]
+        self.assertEqual(bears.count({"dir": "supports", "claim": "filter-cuts-winter-mae"}), 1)
+        self.assertEqual(bears.count({"dir": "weakens", "claim": "filter-cuts-winter-mae"}), 1)
+
+        # 3. Error cases: non-Claim record, Work without outcomes, and wrong `--bears`/`--supports` flag hint
+        before = Path(self.graph).read_text(encoding="utf-8")
+        bad_kind = self.rgraph("add", "work", "w-bad", "--under", "data-q", "--text", "Work.",
+                               "--supported-by", "compare-sources", session=SID)
+        self.assertEqual(bad_kind.returncode, 1)
+        self.assertIn("Claim에만 사용합니다", bad_kind.stderr)
+        self.assertEqual(Path(self.graph).read_text(encoding="utf-8"), before)
+
+        no_out = self.rgraph("add", "claim", "c-no-out", "--under", "data-q", "--text", "Claim.",
+                             "--status", "supported", "--supported-by", "fetch-more-stations", session=SID)
+        self.assertEqual(no_out.returncode, 1)
+        self.assertIn("아직 outcome이 없습니다", no_out.stderr)
+        self.assertEqual(Path(self.graph).read_text(encoding="utf-8"), before)
+
+        for wrong_flag in ("--bears", "--supports", "--weakens"):
+            bad_flag = self.rgraph("add", "claim", "c-wrong", "--under", "data-q", "--text", "Claim.",
+                                   wrong_flag, "compare-sources", session=SID)
+            self.assertEqual(bad_flag.returncode, 2)
+            self.assertIn("--supported-by <work-id>", bad_flag.stderr)
+
+        # 4. Unlinked supported claim emits actionable hint alongside advisory warning
+        unlinked = self.rgraph("add", "claim", "c-unlinked", "--under", "data-q", "--title", "미연결 주장",
+                               "--text", "근거가 아직 연결되지 않은 주장.", "--status", "supported", session=SID)
+        self.assertEqual(unlinked.returncode, 0, unlinked.stderr)
+        self.assertIn("supported인데 supports bears가 없음", unlinked.stdout)
+        self.assertIn("rgraph set c-unlinked --supported-by <work-id>", unlinked.stdout)
+
+    def test_ref_splits_comma_joined_paths_unless_literal_file_exists(self):
+        self.turn_on(SID, "data-q")
+        # 1. Comma-joined non-existent paths split into individual refs on outcome, add, and set
+        r = self.rgraph("outcome", "fetch-more-stations", "측정 완료.",
+                        "--ref", "runs/a/audit.json,runs/a/sync.json,research/a/summary.html", session=SID)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.rgraph("set", "fetch-more-stations", "--ref", "logs/extra1.md, logs/extra2.md, runs/a/audit.json", session=SID)
+        # 2. Literal existing file containing a comma is preserved intact
+        comma_file = Path(self.graph).parent.parent / "data" / "exp,v2.csv"
+        comma_file.parent.mkdir(parents=True, exist_ok=True)
+        comma_file.write_text("x,y\n1,2\n", encoding="utf-8")
+        self.rgraph("set", "fetch-more-stations", "--ref", "data/exp,v2.csv", session=SID)
+        lines = [json.loads(x) for x in Path(self.graph).read_text(encoding="utf-8").splitlines()[1:]]
+        rec = next(x for x in lines if x["id"] == "fetch-more-stations")
+        self.assertEqual(rec["ref"], [
+            "runs/a/audit.json",
+            "runs/a/sync.json",
+            "research/a/summary.html",
+            "logs/extra1.md",
+            "logs/extra2.md",
+            "data/exp,v2.csv",
+        ])
+
+    def test_on_and_brief_stay_within_combined_9kb_budget_with_long_plugin_path(self):
+        # Populate a dense graph + deep (>130-char) symlink path simulating provider userdata roots
+        for i in range(18):
+            self.rgraph("add", "claim", f"dense-claim-{i}", "--under", "data-q",
+                        "--title", f"밀집 주장 {i}",
+                        "--text", f"겨울 산간 구간 검증 결과 {i}에서 관측소 오차가 위성 대비 일관되게 낮았다.",
+                        "--status", "supported")
+        for i in range(10):
+            self.rgraph("add", "work", f"dense-work-{i}", "--under", "data-q",
+                        "--title", f"밀집 실험 {i}",
+                        "--text", f"겨울 산간 구간 검증 실험 {i}의 조건과 결과를 정리한다.",
+                        "--status", "running", "--need", "구간별 오차 확인", "--expect", "오차 1.2도 미만",
+                        "--ref", f"runs/dense/exp_{i}.json")
+            self.rgraph("outcome", f"dense-work-{i}",
+                        f"실험 {i}에서 산간 오차가 1.{i % 9}도로 측정돼 기준선 대비 개선이 확인됐다.")
+        deep_dir = self.tmp / ("a" * 35) / ("b" * 35) / ("c" * 35) / "plugins"
+        deep_dir.mkdir(parents=True)
+        link = deep_dir / "research"
+        link.symlink_to(ROOT)
+        env = {"PLUGIN_ROOT": str(link)}
+
+        out_focused = self.on("data-q", session=SID, env=env)
+        self.assertLessEqual(len(out_focused.encode("utf-8")), 9000)
+        self.assertIn("질문 지도", out_focused)
+        self.assertIn("## 질문 `data-q` [open]", out_focused)
+        # Long binary path appears at most 3 times (CLI=, scope, add), not 11 times
+        self.assertLessEqual(out_focused.count(f"{link}/bin/rgraph"), 3)
+
+        out_bare = self.on(session="ffffffff-0000-4000-8000-000000000099", env=env)
+        self.assertLessEqual(len(out_bare.encode("utf-8")), 9000)
+        self.assertIn("## 현재 프로젝트 핵심 현황", out_bare)
+
+        br = self.rgraph("brief", env=env)
+        self.assertEqual(br.returncode, 0, br.stderr)
+        self.assertLessEqual(len(br.stdout.encode("utf-8")), 9000)
+        br_q = self.rgraph("brief", "data-q", env=env)
+        self.assertEqual(br_q.returncode, 0, br_q.stderr)
+        self.assertLessEqual(len(br_q.stdout.encode("utf-8")), 9000)
+
     def test_invalid_write_fails_without_modifying_graph(self):
         before = Path(self.graph).read_text(encoding="utf-8")
         # done Work without outcome is a hard violation

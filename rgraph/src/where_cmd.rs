@@ -166,7 +166,7 @@ fn q_brief(g: &Graph, q: &Record) -> Value {
         "text": cut(&q.text, 120),
         "status": q.status,
         "position": pos,
-        "stale": g.stale_date(q),
+        "stale": g.effective_stale_date(q),
     })
 }
 
@@ -178,7 +178,7 @@ fn q_stub(g: &Graph, q: &Record, written: Option<&HashSet<&str>>) -> Value {
         m.insert("text".into(), json!(cut(&q.text, 80)));
     }
     m.insert("status".into(), json!(q.status));
-    m.insert("stale".into(), json!(g.stale_date(q)));
+    m.insert("stale".into(), json!(g.effective_stale_date(q)));
     if written.is_some_and(|w| w.contains(q.id.as_str())) {
         m.insert("in_session".into(), json!(true));
     }
@@ -195,7 +195,7 @@ fn q_compact(g: &Graph, q: &Record, written: &HashSet<&str>, slim_text: bool) ->
     }
     m.insert("status".into(), json!(q.status));
     m.insert("position".into(), json!(pos));
-    m.insert("stale".into(), json!(g.stale_date(q)));
+    m.insert("stale".into(), json!(g.effective_stale_date(q)));
     if written.contains(q.id.as_str()) {
         m.insert("in_session".into(), json!(true));
     }
@@ -671,7 +671,7 @@ fn build_wrap(g: &Graph, current: Option<&Session>, touched_ids: &[String]) -> V
         if let Some(q) = g.get(qid).filter(|r| r.kind == "Question" && r.status == "open") {
             if q.positions.is_empty() {
                 wrap.push(format!("질문 `{}`에 현재 입장(position)이 없습니다", q.id));
-            } else if let Some(newer) = g.stale_date(q) {
+            } else if let Some(newer) = g.effective_stale_date(q) {
                 wrap.push(format!("질문 `{}`의 입장이 최신 결과({newer})보다 오래되었습니다", q.id));
             }
         }
@@ -1318,7 +1318,7 @@ pub fn build_opts(g: &Graph, current: Option<&Session>, compact: bool) -> Value 
                     json!(q.position().map(|p| json!({"at": p.at, "text": cut(&p.text, 140)}))),
                 );
             }
-            m.insert("stale".into(), json!(g.stale_date(q)));
+            m.insert("stale".into(), json!(g.effective_stale_date(q)));
             m.insert("children".into(), Value::Array(shown));
             if children_omitted > 0 {
                 m.insert("children_omitted".into(), json!(children_omitted));
@@ -1488,7 +1488,7 @@ pub fn render_text(g: &Graph, current: Option<&Session>) -> String {
                 let cp = c
                     .position()
                     .map_or_else(|| "입장 없음".to_string(), |p| format!("{} {}", p.at, first_sentence(&p.text, 80)));
-                let stale = if g.stale_date(c).is_some() { " [낡음]" } else { "" };
+                let stale = if g.effective_stale_date(c).is_some() { " [낡음]" } else { "" };
                 out.push(format!("  - {} [{}]{stale} {cp}", label(c), c.status));
             }
         }
@@ -1501,7 +1501,7 @@ pub fn render_text(g: &Graph, current: Option<&Session>) -> String {
             let crumbs: Vec<String> = path.iter().map(|q| label(q)).collect();
             out.push(format!("\n### 경로: {}", crumbs.join(" › ")));
             for q in &path {
-                let stale = if g.stale_date(q).is_some() { " [낡음]" } else { "" };
+                let stale = if g.effective_stale_date(q).is_some() { " [낡음]" } else { "" };
                 let pos = q
                     .position()
                     .map_or_else(|| "입장 없음".to_string(), |p| format!("{} 입장{stale}: {}", p.at, first_sentence(&p.text, 100)));

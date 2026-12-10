@@ -198,6 +198,41 @@ class ScopeTest(ProjectCase):
         br2 = self.rgraph("brief").stdout
         self.assertIn("활성 최전선: 최신 활성 분기 (`fresh-q`)", br2)
 
+    def test_brief_collapses_zero_item_sections_and_interpolates_frontier_id(self):
+        # Crowd outline + all brief sections so `project_brief` hits budget and drains keep=0 sections
+        for i in range(12):
+            self.rgraph("add", "question", f"extra-q-{i}", "--under", "root-q", "--title", f"보조 질문 분기 {i}",
+                        "--text", f"보조 질문 분기 {i}의 연구 범위와 측정 목표를 설명하는 문장입니다?")
+        for i in range(6):
+            self.rgraph("add", "decision", f"pend-{i}", "--under", "data-q", "--title", f"대기 결정 {i}",
+                        "--text", f"충분히 긴 대기 결정 문장 번호 {i}로 관측소 라이선스와 데이터 정책 방향을 확정합니다.",
+                        "--status", "pending", "--by", "user")
+            self.rgraph("add", "decision", f"made-{i}", "--under", "data-q", "--title", f"확정 결정 {i}",
+                        "--text", f"충분히 긴 확정 결정 문장 번호 {i}로 이전 대조군 비교 결과를 근거로 채택합니다.",
+                        "--status", "made", "--by", "user",
+                        "--why", f"충분히 긴 채택 근거 설명 {i}로 겨울 산간 오차 감소 수치를 기록합니다.")
+            self.rgraph("add", "work", f"run-{i}", "--under", "data-q", "--title", f"진행 작업 {i}",
+                        "--text", f"충분히 긴 진행 작업 문장 번호 {i}로 다중 구간 비교 실험과 재현성 검사를 실행합니다.",
+                        "--status", "running", "--need", "핵심 구간별 오차 비교와 게이트 판정 필요성 설명",
+                        "--expect", "기준선 대비 오차 0.5도 이상 감소 및 분산 안정성 확보",
+                        "--ref", f"runs/crowded/exp_report_long_path_{i:02d}.json")
+            self.rgraph("outcome", f"run-{i}",
+                        f"중간 측정 결과 {i}: 겨울 산간 구간 오차가 기준 대비 크게 줄고 안정성이 재현됐다.")
+            self.rgraph("add", "work", f"plan-{i}", "--under", "data-q", "--title", f"계획 작업 {i}",
+                        "--text", f"계획된 후속 작업 문장 번호 {i}.", "--status", "planned")
+            self.rgraph("add", "claim", f"cl-{i}", "--under", "data-q", "--title", f"주장 {i}",
+                        "--text", f"충분히 긴 활성 최전선 주장 문장 번호 {i}.", "--status", "supported")
+            self.rgraph("add", "claim", f"ref-{i}", "--under", "data-q", "--title", f"기각 주장 {i}",
+                        "--text", f"기각된 대안 가설 {i}는 겨울 산간 오차를 줄이지 못했다.", "--status", "refuted")
+        br = self.rgraph("brief").stdout
+        self.assertLessEqual(size(br), 9000)
+        # Never emit orphan headings with 0 items (`### 계획된 작업\n…`) or literal `<질문>` placeholder
+        self.assertNotIn("### 계획된 작업\n…", br)
+        self.assertNotIn("### 활성 최전선 주요 주장\n…", br)
+        self.assertNotIn("rgraph scope <질문>", br)
+        self.assertIn("생략됨:", br)
+        self.assertIn("rgraph scope data-q", br)
+
 
 class BigScopeTest(BigCase):
     def test_budget_with_follow_up_command(self):

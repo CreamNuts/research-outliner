@@ -552,6 +552,18 @@ impl Graph {
         list.into_iter().filter(|c| c.id != q.id).collect()
     }
 
+    /// Latest outcome date across Works directly under `qid` (non-recursive).
+    pub fn direct_latest_outcome_date(&self, qid: &str) -> Option<String> {
+        self.under(qid)
+            .into_iter()
+            .filter(|r| r.kind == "Work")
+            .flat_map(|r| r.outcomes.iter())
+            .map(|o| o.at.as_str())
+            .filter(|d| !d.is_empty())
+            .max()
+            .map(str::to_string)
+    }
+
     /// Latest outcome date across this Question and all its descendant Questions.
     pub fn latest_outcome_date(&self, qid: &str) -> Option<String> {
         let desc = self.descendants(qid);
@@ -567,10 +579,31 @@ impl Graph {
     }
 
     /// Whether a Question has a `position` that is older than a Work outcome anywhere in its subtree.
+    #[cfg(test)]
     pub fn stale_date(&self, q: &Record) -> Option<String> {
         let cur = q.position()?;
         let latest = self.latest_outcome_date(&q.id)?;
         (latest.as_str() > cur.at.as_str()).then_some(latest)
+    }
+
+    /// Actionable staleness for UI/checks: flags immediately when a direct Work under `q` has a
+    /// newer outcome, and gives indirect ancestor Questions a 7-day grace window so deep trees
+    /// don't trigger daily copy-paste position updates on every leaf run.
+    pub fn effective_stale_date(&self, q: &Record) -> Option<String> {
+        const ANCESTOR_STALE_GRACE_DAYS: i64 = 7;
+        let cur = q.position()?;
+        let latest = self.latest_outcome_date(&q.id)?;
+        if latest.as_str() <= cur.at.as_str() {
+            return None;
+        }
+        let direct_stale = self
+            .direct_latest_outcome_date(&q.id)
+            .is_some_and(|d| d.as_str() > cur.at.as_str());
+        if direct_stale || base::days_between(&cur.at, &latest).is_none_or(|d| d >= ANCESTOR_STALE_GRACE_DAYS) {
+            Some(latest)
+        } else {
+            None
+        }
     }
 
     /// Counts of `(supports, weakens)` bears pointing at `claim` across all Work outcomes.
@@ -781,7 +814,27 @@ mod tests {
         assert!(!g.replaced_by.contains_key("c-other")); // reason text never parsed as replaced id
         assert_eq!(g.supports_weakens("c-new"), (1, 0));
         assert_eq!(g.stale_date(&g.records["root-q"]).as_deref(), Some("2026-11-12")); // descendant outcome!
+        // Indirect ancestor gets 7-day grace (2 days < 7 -> None), while direct parent flags at 1 day
+        assert_eq!(g.effective_stale_date(&g.records["root-q"]), None);
         let again = parse(&g.to_jsonl(), "graph.jsonl");
         assert_eq!(again.records.len(), g.records.len());
+    }
+
+    #[test]
+    fn effective_stale_date_distinguishes_direct_and_ancestor_grace() {
+        let text = concat!(
+            "{\"schema\": \"research-graph/v3\", \"project\": \"grace\"}\n",
+            "{\"kind\": \"Question\", \"id\": \"root-q\", \"text\": \"Root?\", \"status\": \"open\", \"at\": \"2026-11-01\", \"positions\": [{\"at\": \"2026-11-10\", \"text\": \"Root pos\"}]}\n",
+            "{\"kind\": \"Question\", \"id\": \"mid-q\", \"text\": \"Mid?\", \"status\": \"open\", \"at\": \"2026-11-01\", \"under\": \"root-q\", \"positions\": [{\"at\": \"2026-11-16\", \"text\": \"Mid pos\"}]}\n",
+            "{\"kind\": \"Question\", \"id\": \"leaf-q\", \"text\": \"Leaf?\", \"status\": \"open\", \"at\": \"2026-11-01\", \"under\": \"mid-q\", \"positions\": [{\"at\": \"2026-11-16\", \"text\": \"Leaf pos\"}]}\n",
+            "{\"kind\": \"Work\", \"id\": \"w1\", \"text\": \"Run.\", \"status\": \"done\", \"at\": \"2026-11-17\", \"under\": \"leaf-q\", \"outcomes\": [{\"at\": \"2026-11-17\", \"text\": \"Done.\"}]}\n",
+        );
+        let g = parse(text, "graph.jsonl");
+        // Direct parent `leaf-q` is 1 day behind -> stale immediately
+        assert_eq!(g.effective_stale_date(&g.records["leaf-q"]).as_deref(), Some("2026-11-17"));
+        // Indirect parent `mid-q` is 1 day behind (< 7) -> within grace
+        assert_eq!(g.effective_stale_date(&g.records["mid-q"]), None);
+        // Indirect ancestor `root-q` is 7 days behind (>= 7) -> stale
+        assert_eq!(g.effective_stale_date(&g.records["root-q"]).as_deref(), Some("2026-11-17"));
     }
 }

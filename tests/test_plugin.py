@@ -74,6 +74,8 @@ class AntigravityRulesTest(unittest.TestCase):
         })
         self.assertIn("`${GEMINI_HOME:-$HOME/.gemini}/config/plugins/research/skills/<name>/SKILL.md`", self.text)
         self.assertIn("`research-start`, `research-where`, `research-explain` or `research-import`", self.text)
+        self.assertIn("standalone token", self.text)
+        self.assertIn("start or end", self.text)
         for t in triggers:
             self.assertTrue((ROOT / "skills" / t.removeprefix("$").removeprefix("research:") / "SKILL.md").is_file(), t)
 

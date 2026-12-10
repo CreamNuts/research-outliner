@@ -83,7 +83,8 @@ const fn spec(name: &'static str, positionals: &'static [(&'static str, Nargs)],
 }
 
 const RECORD_OPTS: &[&str] = &["--title", "--text", "--under", "--status", "--at", "--need", "--expect", "--by", "--why",
-                               "--on", "--replaces", "--uses", "--ref", "--was", "--body", "--detail", "--append-detail"];
+                               "--on", "--replaces", "--uses", "--ref", "--was", "--body", "--detail", "--append-detail",
+                               "--supported-by", "--weakened-by"];
 
 const SPECS: [Spec; 18] = [
     spec("init", &[("root_id", Nargs::One)], &[], &["--title", "--text", "--project", "--at"],
@@ -106,7 +107,7 @@ const SPECS: [Spec; 18] = [
     spec("add", &[("kind", Nargs::One), ("id", Nargs::One)], &[], RECORD_OPTS,
          "usage: rgraph add [-h] [--graph GRAPH] kind id [--title TITLE] --text TEXT [--under Q] ...\n",
          "  kind           question|claim|work|decision\n  id             소문자 kebab-case id\n",
-         "  --title TITLE  짧은 제목 (2~6단어, 30자 이하 권장, 40자 초과 시 경고)\n  --text TEXT    한 문장 (90자 이하 권장, 최대 160자)\n  --under Q      속한 Question id\n  --status S     상태\n  --need/--expect/--by/--why/--on/--replaces/--uses/--ref/--was/--body/--detail\n"),
+         "  --title TITLE  짧은 제목 (2~6단어, 30자 이하 권장, 40자 초과 시 경고)\n  --text TEXT    한 문장 (90자 이하 권장, 최대 160자)\n  --under Q      속한 Question id\n  --status S     상태\n  --supported-by W Claim 전용: 이 Claim을 지지하는 Work id (해당 Work 최신 outcome에 supports 연결, 반복 가능)\n  --weakened-by W  Claim 전용: 이 Claim을 약화하는 Work id (해당 Work 최신 outcome에 weakens 연결, 반복 가능)\n  --need/--expect/--by/--why/--on/--replaces/--uses/--ref/--was/--body/--detail\n"),
     spec("outcome", &[("work", Nargs::One), ("text", Nargs::Optional)], &["--done", "--no-keep-detail"],
          &["--at", "--supports", "--weakens", "--shows", "--ref", "--detail", "--amend", "--expect-hash"],
          "usage: rgraph outcome [-h] [--graph GRAPH] [--amend N] [--expect-hash H] [--done] [--supports C] [--weakens C] [--shows S] [--detail TEXT] work [text]\n",
@@ -118,7 +119,7 @@ const SPECS: [Spec; 18] = [
     spec("set", &[("id", Nargs::One)], &[], RECORD_OPTS,
          "usage: rgraph set [-h] [--graph GRAPH] id [--status S] [--title TITLE] [--text TEXT] [--append-detail TEXT] ...\n",
          "  id             대상 기록 id\n",
-         "  --status/--title/--text/--under/--need/--expect/--by/--why/--on/--replaces/--uses/--ref/--was/--body/--detail/--append-detail\n"),
+         "  --supported-by W Claim 전용: 지지 근거 Work id를 해당 Work 최신 outcome에 연결 (반복 가능)\n  --weakened-by W  Claim 전용: 약화 근거 Work id를 해당 Work 최신 outcome에 연결 (반복 가능)\n  --status/--title/--text/--under/--need/--expect/--by/--why/--on/--replaces/--uses/--ref/--was/--body/--detail/--append-detail\n"),
     spec("check", &[], &["--all"], &["--ids"], "usage: rgraph check [-h] [--graph GRAPH] [--ids IDS] [--all]\n",
          "", "  --ids IDS      쉼표로 구분한 id만\n  --all          묶인 권고와 조상 낡음 경고를 모두 펼쳐서 출력\n"),
     spec("splice", &[("fragments", Nargs::Some)], &[], &["--expect-hash"],
@@ -280,7 +281,17 @@ fn parse_args(argv: &[String]) -> Args {
     }
     unknown.extend(rest);
     if !unknown.is_empty() {
-        usage_error(TOP_USAGE, "rgraph", &format!("unrecognized arguments: {}", unknown.join(" ")));
+        let hint = if matches!(spec.name, "add" | "set")
+            && unknown.iter().any(|u| {
+                let flag = u.split('=').next().unwrap_or(u.as_str());
+                matches!(flag, "--bears" | "--supports" | "--weakens")
+            })
+        {
+            " (힌트: Claim에 근거 Work를 연결하려면 --supported-by <work-id> / --weakened-by <work-id>를 쓰거나, `rgraph outcome <work-id> --amend <번호> --supports <claim-id>`를 쓰세요)"
+        } else {
+            ""
+        };
+        usage_error(TOP_USAGE, "rgraph", &format!("unrecognized arguments: {}{hint}", unknown.join(" ")));
     }
     a
 }
@@ -415,7 +426,52 @@ fn push_unique(vec: &mut Vec<String>, items: &[String], clean: bool) {
     }
 }
 
-fn apply_record_options(r: &mut Record, a: &Args) -> Result<()> {
+fn ref_exists_literally(raw: &str, graph_path: &str) -> bool {
+    let p = Path::new(raw);
+    if p.is_absolute() || p.exists() {
+        return p.exists();
+    }
+    if let Some(gdir) = Path::new(graph_path).parent() {
+        if gdir.join(p).exists() {
+            return true;
+        }
+        if let Some(root) = gdir.parent() {
+            if root.join(p).exists() {
+                return true;
+            }
+        }
+    }
+    false
+}
+
+/// Appends unique `--ref` paths, splitting comma-joined lists (`a.json,b.json`) unless the
+/// comma-containing string exists literally as a single file on disk.
+fn push_refs(target: &mut Vec<String>, items: &[String], graph_path: &str) {
+    for raw in items {
+        let trimmed = base::strip(raw);
+        if trimmed.is_empty() {
+            continue;
+        }
+        if trimmed.contains(',') && !ref_exists_literally(trimmed, graph_path) {
+            let parts: Vec<&str> = trimmed.split(',').map(base::strip).filter(|s| !s.is_empty()).collect();
+            if parts.len() >= 2 {
+                for part in parts {
+                    let v = part.to_string();
+                    if !target.contains(&v) {
+                        target.push(v);
+                    }
+                }
+                continue;
+            }
+        }
+        let v = trimmed.to_string();
+        if !target.contains(&v) {
+            target.push(v);
+        }
+    }
+}
+
+fn apply_record_options(r: &mut Record, a: &Args, graph_path: &str) -> Result<()> {
     if let Some(t) = a.option("--title") {
         r.title = Some(base::strip(t).to_string()).filter(|s| !s.is_empty());
     }
@@ -461,12 +517,7 @@ fn apply_record_options(r: &mut Record, a: &Args) -> Result<()> {
     push_unique(&mut r.on, a.option_all("--on"), true);
     push_unique(&mut r.uses, a.option_all("--uses"), true);
     push_unique(&mut r.was, a.option_all("--was"), true);
-    for raw in a.option_all("--ref") {
-        let v = base::strip(raw).to_string();
-        if !v.is_empty() && !r.refs.contains(&v) {
-            r.refs.push(v);
-        }
-    }
+    push_refs(&mut r.refs, a.option_all("--ref"), graph_path);
     for raw in a.option_all("--replaces") {
         let rep = parse_replace(raw)?;
         if let Some(existing) = r.replaces.iter_mut().find(|x| x.id == rep.id) {
@@ -480,16 +531,113 @@ fn apply_record_options(r: &mut Record, a: &Args) -> Result<()> {
     Ok(())
 }
 
-fn validate_and_save(g: &mut graph::Graph, path: &str, id: &str, check_title: bool, check_text: bool) -> Result<Vec<check::Violation>> {
+fn attach_claim_evidence(g: &mut graph::Graph, claim_id: &str, a: &Args) -> Result<Vec<(String, usize, &'static str)>> {
+    let mut specs: Vec<(String, &'static str)> = Vec::new();
+    for raw in a.option_all("--supported-by") {
+        for w in raw.split(',').map(clean_id).filter(|s| !s.is_empty()) {
+            specs.push((w, "supports"));
+        }
+    }
+    for raw in a.option_all("--weakened-by") {
+        for w in raw.split(',').map(clean_id).filter(|s| !s.is_empty()) {
+            specs.push((w, "weakens"));
+        }
+    }
+    if specs.is_empty() {
+        return Ok(Vec::new());
+    }
+    if g.records[claim_id].kind != "Claim" {
+        return Err(Error::cli(
+            "--supported-by/--weakened-by는 Claim에만 사용합니다 (Work에는 `rgraph outcome --supports/--weakens`를 쓰세요)",
+        ));
+    }
+    let mut resolved: Vec<(String, &'static str)> = Vec::new();
+    for (want, dir) in specs {
+        let flag = if dir == "supports" { "--supported-by" } else { "--weakened-by" };
+        let wid = g
+            .resolve(&want)
+            .ok_or_else(|| Error::cli(format!("{flag}의 `{want}`가 그래프에 없습니다")))?
+            .to_string();
+        let wrec = &g.records[&wid];
+        if wrec.kind != "Work" {
+            return Err(Error::cli(format!("{flag}의 `{wid}`는 Work가 아닙니다 ({})", wrec.kind)));
+        }
+        if wrec.outcomes.is_empty() {
+            let outcome_flag = if dir == "supports" { "--supports" } else { "--weakens" };
+            return Err(Error::cli(format!(
+                "{flag}의 Work `{wid}`에 아직 outcome이 없습니다 — 먼저 `rgraph outcome {wid} \"…\" {outcome_flag} {claim_id}`로 결과를 기록하세요"
+            )));
+        }
+        resolved.push((wid, dir));
+    }
+    let mut linked = Vec::new();
+    for (wid, dir) in resolved {
+        let existing = g.records[&wid].outcomes.last().unwrap().bears.clone();
+        let mut merged = existing;
+        push_unique_bears(
+            &mut merged,
+            vec![Bear { dir: dir.to_string(), claim: claim_id.to_string() }],
+            g,
+        );
+        let wrec = g.records.get_mut(&wid).unwrap();
+        let out_num = wrec.outcomes.len();
+        wrec.outcomes.last_mut().unwrap().bears = merged;
+        linked.push((wid, out_num, dir));
+    }
+    Ok(linked)
+}
+
+fn validate_and_save_many(
+    g: &mut graph::Graph,
+    path: &str,
+    primary_id: &str,
+    extra_ids: &[String],
+    check_title: bool,
+    check_text: bool,
+) -> Result<Vec<check::Violation>> {
     g.reindex();
-    let check_ids = vec![id.to_string()];
+    let mut check_ids = vec![primary_id.to_string()];
+    for eid in extra_ids {
+        if !check_ids.contains(eid) {
+            check_ids.push(eid.clone());
+        }
+    }
     let problems = check::check(g, Some(&check_ids));
     if !problems.is_empty() {
         let msgs: Vec<String> = problems.iter().map(|p| p.message.clone()).collect();
-        return Err(Error::cli(format!("`{id}` 저장 거부: {}", msgs.join("; "))));
+        return Err(Error::cli(format!("`{primary_id}` 저장 거부: {}", msgs.join("; "))));
     }
     g.write_atomic(path)?;
-    Ok(check::write_warnings(g, id, check_title, check_text))
+    Ok(check::write_warnings(g, primary_id, check_title, check_text))
+}
+
+fn validate_and_save(g: &mut graph::Graph, path: &str, id: &str, check_title: bool, check_text: bool) -> Result<Vec<check::Violation>> {
+    validate_and_save_many(g, path, id, &[], check_title, check_text)
+}
+
+fn print_claim_bears_hint(id: &str, warns: &[check::Violation]) {
+    if warns.iter().any(|w| w.message == "supported인데 supports bears가 없음") {
+        say(&format!(
+            "힌트: 근거 연결은 `rgraph set {id} --supported-by <work-id>` 또는 `rgraph outcome <work-id> --amend <번호> --supports {id}`"
+        ));
+    }
+    if warns.iter().any(|w| w.message.ends_with("인데 weakens bears가 없음")) {
+        say(&format!(
+            "힌트: 근거 연결은 `rgraph set {id} --weakened-by <work-id>` 또는 `rgraph outcome <work-id> --amend <번호> --weakens {id}`"
+        ));
+    }
+}
+
+fn format_others_block(others: &[String]) -> Option<String> {
+    if others.is_empty() {
+        return None;
+    }
+    let mut lines: Vec<String> = others.iter().take(4).cloned().collect();
+    let extra = others.len().saturating_sub(4);
+    if extra > 0 {
+        lines.push(format!("… {extra}개 더 — rgraph where"));
+    }
+    Some(format!("### 함께 켜진 다른 대화\n{}", lines.join("\n")))
 }
 
 // --- commands ---------------------------------------------------------------------------------
@@ -681,53 +829,98 @@ fn cmd_on(a: &Args) -> Result<i32> {
     let others = where_cmd::active_other_sessions(&g, Some(&key), &focus_for_others);
 
     let mut parts = Vec::new();
+    let mut room: Option<usize> = None;
     if !no_rules {
-        parts.push(text::rules(&rgraph_command(), &graph, question, &key.short()));
-        parts.push(text::outline(&g, text::OUTLINE_BUDGET));
+        let rules_text = text::rules(&rgraph_command(), &graph, question, &key.short());
+        let mut avail = text::ON_BUDGET.saturating_sub(text::size(&rules_text));
+        parts.push(rules_text);
+        let ol_cap = text::OUTLINE_BUDGET.min((avail * 2 / 5).max(800)).min(avail.saturating_sub(2));
+        if ol_cap >= 400 {
+            let ol = text::outline(&g, ol_cap);
+            if text::size(&ol) + 2 <= avail {
+                avail -= text::size(&ol) + 2;
+                parts.push(ol);
+            }
+        }
+        room = Some(avail);
     }
+    let other_block = format_others_block(&others);
+    let push_note = |parts: &mut Vec<String>, room: &mut Option<usize>, note: String| {
+        if let Some(r) = room.as_mut() {
+            let need = text::size(&note) + 2;
+            if need <= *r {
+                *r -= need;
+                parts.push(note);
+            }
+        } else {
+            parts.push(note);
+        }
+    };
+    let push_scoped = |parts: &mut Vec<String>, room: Option<usize>, qid: &str| -> Result<Vec<String>> {
+        let (scope_cap, include_others) = match room {
+            Some(avail) => {
+                let ob_need = other_block.as_deref().map_or(0, |b| text::size(b) + 2);
+                let keep_ob = ob_need > 0 && avail >= ob_need + 1200;
+                let for_scope = avail.saturating_sub(if keep_ob { ob_need } else { 0 }).saturating_sub(2);
+                (for_scope, keep_ob)
+            }
+            None => (text::ON_SCOPE_BUDGET, other_block.is_some()),
+        };
+        let (text, ids) = text::scope(&g, qid, Some(scope_cap))?;
+        parts.push(text);
+        if include_others {
+            if let Some(ob) = &other_block {
+                parts.push(ob.clone());
+            }
+        }
+        Ok(ids)
+    };
+    let push_brief = |parts: &mut Vec<String>, room: Option<usize>| {
+        let brief_cap = match room {
+            Some(avail) => avail.saturating_sub(2),
+            None => text::ON_BRIEF_BUDGET,
+        };
+        if brief_cap >= 200 {
+            let brief = text::project_brief(&g, &others, brief_cap);
+            if !brief.is_empty() {
+                parts.push(brief);
+            }
+        }
+    };
     match resolved {
         StartTarget::Exact(record) => {
             let qid = g.home(&record.id).unwrap_or(&record.id);
-            let (text, ids) = text::scope(&g, qid, Some(text::ON_SCOPE_BUDGET))?;
-            parts.push(text);
-            if !others.is_empty() {
-                parts.push(format!("### 함께 켜진 다른 대화\n{}", others.join("\n")));
-            }
+            let ids = push_scoped(&mut parts, room, qid)?;
             sessions::append(&graph, &key, New::Read(&ids))?;
         }
         StartTarget::Suggestions(cands) => {
             let listed: Vec<String> = cands.iter().map(|c| text::label(c)).collect();
-            parts.push(format!(
-                "입력 `{want}`와 관련된 질문 후보: {} — 초점을 고정하려면 `rgraph on --no-rules <id>`로 선택하세요.",
-                listed.join(", ")
-            ));
-            let brief = text::project_brief(&g, &others, text::ON_BRIEF_BUDGET);
-            if !brief.is_empty() {
-                parts.push(brief);
-            }
+            push_note(
+                &mut parts,
+                &mut room,
+                format!(
+                    "입력 `{want}`와 관련된 질문 후보: {} — 초점을 고정하려면 `rgraph on --no-rules <id>`로 선택하세요.",
+                    listed.join(", ")
+                ),
+            );
+            push_brief(&mut parts, room);
         }
         StartTarget::NotFound => {
-            parts.push(format!("질문 `{want}`를 그래프에서 찾지 못했습니다. 위 질문 지도의 id로 rgraph scope <id>를 보세요."));
-            let brief = text::project_brief(&g, &others, text::ON_BRIEF_BUDGET);
-            if !brief.is_empty() {
-                parts.push(brief);
-            }
+            push_note(
+                &mut parts,
+                &mut room,
+                format!("질문 `{want}`를 그래프에서 찾지 못했습니다. 위 질문 지도의 id로 rgraph scope <id>를 보세요."),
+            );
+            push_brief(&mut parts, room);
         }
         StartTarget::None => {
             if let Some(prev_q) = restored_q {
                 let lbl = g.get(prev_q).map(text::label).unwrap_or_else(|| format!("`{prev_q}`"));
-                parts.push(format!("이전 초점 질문 {lbl}의 범위를 이어서 불러왔습니다."));
-                let (text, ids) = text::scope(&g, prev_q, Some(text::ON_SCOPE_BUDGET))?;
-                parts.push(text);
-                if !others.is_empty() {
-                    parts.push(format!("### 함께 켜진 다른 대화\n{}", others.join("\n")));
-                }
+                push_note(&mut parts, &mut room, format!("이전 초점 질문 {lbl}의 범위를 이어서 불러왔습니다."));
+                let ids = push_scoped(&mut parts, room, prev_q)?;
                 sessions::append(&graph, &key, New::Read(&ids))?;
             } else {
-                let brief = text::project_brief(&g, &others, text::ON_BRIEF_BUDGET);
-                if !brief.is_empty() {
-                    parts.push(brief);
-                }
+                push_brief(&mut parts, room);
             }
         }
     }
@@ -745,53 +938,64 @@ fn cmd_brief(a: &Args) -> Result<i32> {
     let cur_key = peeked.as_ref().map(|p| &p.session.key);
     let want = base::strip(&a.many("question").join(" ")).trim_matches('`').to_string();
     let resolved = resolve_start_target(&g, &want);
-    let mut parts = vec![text::outline(&g, text::OUTLINE_BUDGET)];
+    let ol = text::outline(&g, 3200.min(text::OUTLINE_BUDGET));
+    let mut room = text::ON_BUDGET.saturating_sub(text::size(&ol));
+    let mut parts = vec![ol];
+    let push_scoped = |parts: &mut Vec<String>, room: usize, qid: &str| -> Result<()> {
+        let others = where_cmd::active_other_sessions(&g, cur_key, &[qid.to_string()]);
+        let other_block = format_others_block(&others);
+        let ob_need = other_block.as_deref().map_or(0, |b| text::size(b) + 2);
+        let keep_ob = ob_need > 0 && room >= ob_need + 1200;
+        let scope_cap = room.saturating_sub(if keep_ob { ob_need } else { 0 }).saturating_sub(2);
+        let (text, _) = text::scope(&g, qid, Some(scope_cap))?;
+        parts.push(text);
+        if keep_ob {
+            if let Some(ob) = other_block {
+                parts.push(ob);
+            }
+        }
+        Ok(())
+    };
+    let push_brief = |parts: &mut Vec<String>, room: usize| {
+        let brief_cap = room.saturating_sub(2);
+        if brief_cap >= 200 {
+            let others = where_cmd::active_other_sessions(&g, cur_key, &[]);
+            let brief = text::project_brief(&g, &others, brief_cap);
+            if !brief.is_empty() {
+                parts.push(brief);
+            }
+        }
+    };
     match resolved {
         StartTarget::Exact(record) => {
             let qid = g.home(&record.id).unwrap_or(&record.id);
-            let others = where_cmd::active_other_sessions(&g, cur_key, &[qid.to_string()]);
-            let (text, _) = text::scope(&g, qid, Some(text::ON_SCOPE_BUDGET))?;
-            parts.push(text);
-            if !others.is_empty() {
-                parts.push(format!("### 함께 켜진 다른 대화\n{}", others.join("\n")));
-            }
+            push_scoped(&mut parts, room, qid)?;
         }
         StartTarget::Suggestions(cands) if cands.len() == 1 => {
             let qid = cands[0].id.as_str();
-            let others = where_cmd::active_other_sessions(&g, cur_key, &[qid.to_string()]);
-            parts.push(format!("입력 `{want}`에서 질문 {}를 선택했습니다.", text::label(cands[0])));
-            let (text, _) = text::scope(&g, qid, Some(text::ON_SCOPE_BUDGET))?;
-            parts.push(text);
-            if !others.is_empty() {
-                parts.push(format!("### 함께 켜진 다른 대화\n{}", others.join("\n")));
-            }
+            let note = format!("입력 `{want}`에서 질문 {}를 선택했습니다.", text::label(cands[0]));
+            room = room.saturating_sub(text::size(&note) + 2);
+            parts.push(note);
+            push_scoped(&mut parts, room, qid)?;
         }
         StartTarget::Suggestions(cands) => {
             let listed: Vec<String> = cands.iter().map(|c| text::label(c)).collect();
-            parts.push(format!(
+            let note = format!(
                 "입력 `{want}`에 여러 질문이 일치합니다: {} — 특정 분기는 `rgraph brief <id>` 또는 `rgraph scope <id>`로 보세요.",
                 listed.join(", ")
-            ));
-            let others = where_cmd::active_other_sessions(&g, cur_key, &[]);
-            let brief = text::project_brief(&g, &others, text::ON_BRIEF_BUDGET);
-            if !brief.is_empty() {
-                parts.push(brief);
-            }
+            );
+            room = room.saturating_sub(text::size(&note) + 2);
+            parts.push(note);
+            push_brief(&mut parts, room);
         }
         StartTarget::NotFound => {
-            parts.push(format!("질문 `{want}`를 그래프에서 찾지 못했습니다. 아래 전체 현황과 질문 지도를 참고하세요."));
-            let others = where_cmd::active_other_sessions(&g, cur_key, &[]);
-            let brief = text::project_brief(&g, &others, text::ON_BRIEF_BUDGET);
-            if !brief.is_empty() {
-                parts.push(brief);
-            }
+            let note = format!("질문 `{want}`를 그래프에서 찾지 못했습니다. 아래 전체 현황과 질문 지도를 참고하세요.");
+            room = room.saturating_sub(text::size(&note) + 2);
+            parts.push(note);
+            push_brief(&mut parts, room);
         }
         StartTarget::None => {
-            let others = where_cmd::active_other_sessions(&g, cur_key, &[]);
-            let brief = text::project_brief(&g, &others, text::ON_SCOPE_BUDGET);
-            if !brief.is_empty() {
-                parts.push(brief);
-            }
+            push_brief(&mut parts, room);
         }
     }
     say(&parts.join("\n\n"));
@@ -898,7 +1102,7 @@ fn cmd_add(a: &Args) -> Result<i32> {
     if let Some(ref active) = act {
         r.in_conv = Some(active.session.key.short());
     }
-    apply_record_options(&mut r, a)?;
+    apply_record_options(&mut r, a, &graph_path)?;
     r.line = g.records.len() + 2;
 
     // insert after the last record under the same question, else at the end
@@ -912,17 +1116,30 @@ fn cmd_add(a: &Args) -> Result<i32> {
         new_map.insert(rec.id.clone(), rec);
     }
     g.records = new_map;
+    g.reindex();
 
-    let warns = validate_and_save(&mut g, &graph_path, &id, true, true)?;
+    let linked = attach_claim_evidence(&mut g, &id, a)?;
+    let extra_ids: Vec<String> = linked.iter().map(|(w, _, _)| w.clone()).collect();
+    let warns = validate_and_save_many(&mut g, &graph_path, &id, &extra_ids, true, true)?;
     let after_hash = graph::file_fingerprint(&graph_path);
-    log_write_nonfatal(&graph_path, &caller, act.as_ref(), &[id.clone()], after_hash.as_deref());
+    let mut logged_ids = vec![id.clone()];
+    for wid in &extra_ids {
+        if !logged_ids.contains(wid) {
+            logged_ids.push(wid.clone());
+        }
+    }
+    log_write_nonfatal(&graph_path, &caller, act.as_ref(), &logged_ids, after_hash.as_deref());
     say(&format!("추가함: {} `{id}` [{}]", spec.name, g.records[&id].status));
+    for (wid, out_num, dir) in &linked {
+        say(&format!("근거 연결함: Work `{wid}` outcome #{out_num} → {dir} `{id}`"));
+    }
     if g.records[&id].title.is_none() {
         say(&format!("권고: `{id}`에 title이 없습니다 (--title \"2~6단어 제목\" 권장)"));
     }
-    for w in warns {
+    for w in &warns {
         say(&format!("권고: {w}"));
     }
+    print_claim_bears_hint(&id, &warns);
     Ok(0)
 }
 
@@ -1044,12 +1261,7 @@ fn cmd_outcome(a: &Args) -> Result<i32> {
             let archived = format!("[{old_at} outcome #{} 원문] {old_text}", idx + 1);
             append_detail_line(rec, &archived);
         }
-        for raw in a.option_all("--ref") {
-            let v = base::strip(raw).to_string();
-            if !v.is_empty() && !rec.refs.contains(&v) {
-                rec.refs.push(v);
-            }
-        }
+        push_refs(&mut rec.refs, a.option_all("--ref"), &graph_path);
         let detail_at = a.option("--at").map(base::strip).filter(|s| !s.is_empty()).map(str::to_string).unwrap_or_else(|| old_at.clone());
         for raw in a.option_all("--detail") {
             let v = base::strip(raw);
@@ -1089,12 +1301,7 @@ fn cmd_outcome(a: &Args) -> Result<i32> {
     push_unique_bears(&mut bears, incoming_bears, &g);
     let rec = g.records.get_mut(&id).unwrap();
     rec.outcomes.push(Outcome { at: at.clone(), text: body, bears, shows: incoming_shows });
-    for raw in a.option_all("--ref") {
-        let v = base::strip(raw).to_string();
-        if !v.is_empty() && !rec.refs.contains(&v) {
-            rec.refs.push(v);
-        }
-    }
+    push_refs(&mut rec.refs, a.option_all("--ref"), &graph_path);
     for raw in a.option_all("--detail") {
         let v = base::strip(raw);
         if !v.is_empty() {
@@ -1169,21 +1376,40 @@ fn cmd_set(a: &Args) -> Result<i32> {
         let rec = g.records.get_mut(&id).unwrap();
         let had_detail = rec.detail.as_deref().is_some_and(|d| !d.is_empty());
         let old_detail = rec.detail.clone();
-        apply_record_options(rec, a)?;
+        apply_record_options(rec, a, &graph_path)?;
         had_detail && a.option("--detail").is_some() && rec.detail != old_detail
     };
+    let linked = attach_claim_evidence(&mut g, &id, a)?;
+    let extra_ids: Vec<String> = linked.iter().map(|(w, _, _)| w.clone()).collect();
     let status = g.records[&id].status.clone();
     let kind = g.records[&id].kind.clone();
-    let warns = validate_and_save(&mut g, &graph_path, &id, a.option("--title").is_some(), a.option("--text").is_some())?;
+    let warns = validate_and_save_many(
+        &mut g,
+        &graph_path,
+        &id,
+        &extra_ids,
+        a.option("--title").is_some(),
+        a.option("--text").is_some(),
+    )?;
     let after_hash = graph::file_fingerprint(&graph_path);
-    log_write_nonfatal(&graph_path, &caller, act.as_ref(), &[id.clone()], after_hash.as_deref());
+    let mut logged_ids = vec![id.clone()];
+    for wid in &extra_ids {
+        if !logged_ids.contains(wid) {
+            logged_ids.push(wid.clone());
+        }
+    }
+    log_write_nonfatal(&graph_path, &caller, act.as_ref(), &logged_ids, after_hash.as_deref());
     say(&format!("수정함: {kind} `{id}` [{status}]"));
+    for (wid, out_num, dir) in &linked {
+        say(&format!("근거 연결함: Work `{wid}` outcome #{out_num} → {dir} `{id}`"));
+    }
     if overwrote_detail {
         say(&format!("참고: `{id}` 기존 detail을 덮어썼습니다 (보존 누적은 `--append-detail` 사용)"));
     }
-    for w in warns {
+    for w in &warns {
         say(&format!("권고: {w}"));
     }
+    print_claim_bears_hint(&id, &warns);
     Ok(0)
 }
 

@@ -154,6 +154,34 @@ class CheckTest(ProjectCase):
         for i in range(7):
             self.assertIn(f"`cl-{i}` supported인데 supports bears가 없음", expanded.stdout)
 
+    def test_ancestor_stale_grace_and_comma_joined_ref_warning(self):
+        p = Path(self.tmp) / "grace_and_ref.jsonl"
+        lines = [
+            {"schema": "research-graph/v3", "project": "grace"},
+            # Ancestor `root-q` is 8 days behind (>= 7 -> stale), `mid-q` is 1 day behind (< 7 -> NOT stale)
+            {"id": "root-q", "kind": "Question", "title": "루트", "text": "루트?", "status": "open", "at": "2026-01-01",
+             "positions": [{"at": "2026-01-12", "text": "오래된 루트 입장."}]},
+            {"id": "mid-q", "kind": "Question", "title": "중간", "text": "중간?", "status": "open", "at": "2026-01-01",
+             "under": "root-q", "positions": [{"at": "2026-01-19", "text": "어제 중간 입장."}]},
+            {"id": "leaf-q", "kind": "Question", "title": "말단", "text": "말단?", "status": "open", "at": "2026-01-01",
+             "under": "mid-q", "positions": [{"at": "2026-01-20", "text": "오늘 말단 입장."}]},
+            {"id": "leaf-w", "kind": "Work", "title": "오늘 실험", "text": "실험.", "status": "done", "at": "2026-01-20",
+             "under": "leaf-q", "ref": ["runs/a/audit.json,runs/a/sync.json"],
+             "outcomes": [{"at": "2026-01-20", "text": "새 결과 1.0."}]},
+        ]
+        p.write_text("\n".join(json.dumps(x, ensure_ascii=False) for x in lines) + "\n")
+
+        chk = run("--graph", p, "check", "--all")
+        self.assertEqual(chk.returncode, 0, chk.stdout)
+        self.assertIn("`root-q` 하위 최신 결과(2026-01-20)", chk.stdout)
+        self.assertNotIn("`mid-q` 하위 최신 결과", chk.stdout)
+        self.assertNotIn("`leaf-q` 하위 최신 결과", chk.stdout)
+        self.assertIn("`leaf-w` ref에 쉼표로 묶인 경로가 있음", chk.stdout)
+
+        ol = run("--graph", p, "outline").stdout
+        self.assertIn("루트 (`root-q`) [open] 2026-01-12 입장 [낡음]", ol)
+        self.assertNotIn("중간 (`mid-q`) [open] 2026-01-19 입장 [낡음]", ol)
+
 
 if __name__ == "__main__":
     unittest.main()
