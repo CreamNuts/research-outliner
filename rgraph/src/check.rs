@@ -106,6 +106,11 @@ fn record(g: &Graph, r: &Record) -> Vec<Violation> {
             out.push(v(format!("on의 `{target}`가 그래프에 없음")));
         }
     }
+    for old in &r.was {
+        if let Some(other) = g.records.values().find(|x| x.id != r.id && (x.id == *old || x.was.contains(old))) {
+            out.push(v(format!("was의 `{old}`가 `{}`와 겹침", other.id)));
+        }
+    }
     for p in &r.positions {
         if !graph::valid_date(&p.at) {
             out.push(v(format!("position의 at `{}`이 YYYY-MM-DD가 아님", p.at)));
@@ -156,10 +161,9 @@ pub fn warnings(g: &Graph, ids: Option<&[String]>) -> Vec<Violation> {
     warnings_opts(g, ids, true, true, true)
 }
 
-/// Advisory warnings for a single record write command without repeating old length warnings on
-/// untouched fields.
-pub fn write_warnings(g: &Graph, id: &str, check_title: bool, check_text: bool) -> Vec<Violation> {
-    warnings_opts(g, Some(&[id.to_string()]), check_title, check_text, false)
+/// Advisory warnings for write commands without repeating old length warnings on untouched fields.
+pub fn write_warnings(g: &Graph, ids: &[String], check_title: bool, check_text: bool) -> Vec<Violation> {
+    warnings_opts(g, Some(ids), check_title, check_text, false)
 }
 
 fn warnings_opts(g: &Graph, ids: Option<&[String]>, check_title: bool, check_text: bool, check_latest_body: bool) -> Vec<Violation> {
@@ -209,6 +213,14 @@ fn warnings_opts(g: &Graph, ids: Option<&[String]>, check_title: bool, check_tex
             match r.status.as_str() {
                 "supported" if sup == 0 => out.push(w("supported인데 supports bears가 없음".to_string())),
                 "weakened" | "refuted" if wk == 0 => out.push(w(format!("{}인데 weakens bears가 없음", r.status))),
+                "open" if sup > 0 || wk > 0 => {
+                    let hint = match (sup > 0, wk > 0) {
+                        (true, false) => "supports 근거 있음 — 확정 시 `--status supported`",
+                        (false, true) => "weakens 근거 있음 — 하향 시 `--status weakened` 또는 `refuted`",
+                        _ => "supports·weakens 근거 있음 — 상태 갱신 검토",
+                    };
+                    out.push(w(format!("open인데 {hint}")));
+                }
                 _ => {}
             }
         }
@@ -247,6 +259,8 @@ fn group_category(msg: &str) -> Option<&'static str> {
         Some("supported인데 supports bears가 없음")
     } else if msg.ends_with("인데 weakens bears가 없음") {
         Some("weakened/refuted인데 weakens bears가 없음")
+    } else if msg.starts_with("open인데 ") && msg.contains("근거 있음") {
+        Some("open Claim에 bears 근거 있음 (상태 갱신 검토)")
     } else if msg.starts_with("ref에 쉼표로 묶인 경로가 있음:") {
         Some("ref에 쉼표로 묶인 경로")
     } else if msg.starts_with("최근 outcome이 ") && msg.contains("자입니다") {

@@ -4,7 +4,7 @@
 //! shows it. Record text is quoted as written; the framing is Korean.
 
 use crate::base::{self, Error, Result};
-use crate::graph::{Dated, Graph, Outcome, Record, KINDS};
+use crate::graph::{self, Dated, Graph, Outcome, Record, KINDS, SHOWS_DIRECTIONS};
 use indexmap::IndexSet;
 use std::collections::{HashMap, HashSet};
 
@@ -804,6 +804,8 @@ pub fn project_brief(g: &Graph, others: &[String], budget: usize) -> String {
 
 // --- show -----------------------------------------------------------------------------
 
+const SHOW_MAX_HISTORY: usize = 6;
+
 fn format_record(r: &Record, full: bool) -> String {
     let mut lines = vec![format!("- **{} `{}`** [{}] ({})", r.kind, r.id, r.status, r.at)];
     if let Some(t) = r.title.as_deref().filter(|s| !s.is_empty()) {
@@ -816,7 +818,11 @@ fn format_record(r: &Record, full: bool) -> String {
     if let Some(i) = &r.in_conv {
         lines.push(format!("  - in: {i}"));
     }
-    for p in &r.positions {
+    let pos_skip = if full { 0 } else { r.positions.len().saturating_sub(SHOW_MAX_HISTORY) };
+    if pos_skip > 0 {
+        lines.push(format!("  - … 이전 position {pos_skip}건 생략 — rgraph show {} --full", r.id));
+    }
+    for p in &r.positions[pos_skip..] {
         lines.push(format!("  - position: {} | {}", p.at, p.text));
     }
     if let Some(n) = &r.need {
@@ -825,7 +831,11 @@ fn format_record(r: &Record, full: bool) -> String {
     if let Some(e) = &r.expect {
         lines.push(format!("  - expect: {e}"));
     }
-    for (idx, o) in r.outcomes.iter().enumerate() {
+    let out_skip = if full { 0 } else { r.outcomes.len().saturating_sub(SHOW_MAX_HISTORY) };
+    if out_skip > 0 {
+        lines.push(format!("  - … 이전 outcome {out_skip}건 생략 — rgraph show {} --full", r.id));
+    }
+    for (idx, o) in r.outcomes.iter().enumerate().skip(out_skip) {
         let num = idx + 1;
         let h = crate::graph::outcome_hash(o);
         let bears: Vec<String> = o.bears.iter().map(|b| format!("{} `{}`", b.dir, b.claim)).collect();
@@ -887,12 +897,13 @@ pub fn show(g: &Graph, ids: &[String], full: bool) -> (String, Vec<String>) {
         }
         shown.push(r.id.clone());
         out.push(format_record(r, full));
+        let out_skip = if full { 0 } else { r.outcomes.len().saturating_sub(SHOW_MAX_HISTORY) };
         let mut linked: IndexSet<&str> = IndexSet::new();
         for id in r.under.iter().map(String::as_str)
             .chain(r.replaces.iter().map(|x| x.id.as_str()))
             .chain(r.uses.iter().map(String::as_str))
             .chain(r.on.iter().map(String::as_str))
-            .chain(r.outcomes.iter().flat_map(|o| o.bears.iter().map(|b| b.claim.as_str())))
+            .chain(r.outcomes[out_skip..].iter().flat_map(|o| o.bears.iter().map(|b| b.claim.as_str())))
         {
             if let Some(res) = g.resolve(id).filter(|&i| i != r.id) {
                 linked.insert(res);
@@ -924,7 +935,8 @@ fn render_template(template: &str, rgraph: &str, graph: &str, question: Option<&
     let question_text = question.map_or("지정 없음".to_string(), |q| format!("`{q}`"));
     let values = [("rgraph", rgraph.to_string()), ("graph", graph.to_string()), ("question", question_text),
                   ("question_id", question.unwrap_or("question-id").to_string()), ("prefix", prefix.to_string()),
-                  ("today", base::today())];
+                  ("today", base::today()), ("statuses", graph::status_summary()),
+                  ("shows_dirs", SHOWS_DIRECTIONS.join("|"))];
     let mut out = String::new();
     let mut rest = template;
     while let Some(i) = rest.find(['{', '}']) {

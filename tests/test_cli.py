@@ -294,6 +294,156 @@ class WriteCommandsTest(ProjectCase):
         self.assertIn("supported인데 supports bears가 없음", unlinked.stdout)
         self.assertIn("rgraph set c-unlinked --supported-by <work-id>", unlinked.stdout)
 
+    def test_add_claim_infers_status_from_evidence_flags_and_warns_when_open(self):
+        self.turn_on(SID, "data-q")
+        # 1. `add claim --supported-by` without `--status` auto-sets `supported`
+        r_sup = self.rgraph("add", "claim", "auto-sup-claim", "--under", "data-q", "--title", "자동 지지 주장",
+                            "--text", "관측소 보정이 겨울 오차를 일관되게 줄인다.",
+                            "--supported-by", "compare-sources", session=SID)
+        self.assertEqual(r_sup.returncode, 0, r_sup.stderr)
+        self.assertIn("추가함: Claim `auto-sup-claim` [supported]", r_sup.stdout)
+        self.assertIn("근거 연결함: Work `compare-sources` outcome #1 → supports `auto-sup-claim`", r_sup.stdout)
+        self.assertNotIn("open인데", r_sup.stdout)
+
+        # 2. `add claim --weakened-by` without `--status` auto-sets `weakened`
+        r_wk = self.rgraph("add", "claim", "auto-wk-claim", "--under", "data-q", "--title", "자동 약화 주장",
+                           "--text", "단일 위성 채널만으로 산간 편차를 보정한다.",
+                           "--weakened-by", "compare-sources", session=SID)
+        self.assertEqual(r_wk.returncode, 0, r_wk.stderr)
+        self.assertIn("추가함: Claim `auto-wk-claim` [weakened]", r_wk.stdout)
+
+        # 3. Mixed `--supported-by` + `--weakened-by` without `--status` stays `open` and emits check warning
+        r_mix = self.rgraph("add", "claim", "mixed-claim", "--under", "data-q", "--title", "혼재 근거 주장",
+                            "--text", "계절에 따라 관측소 이득이 갈린다.",
+                            "--supported-by", "compare-sources", "--weakened-by", "compare-sources", session=SID)
+        self.assertEqual(r_mix.returncode, 0, r_mix.stderr)
+        self.assertIn("추가함: Claim `mixed-claim` [open]", r_mix.stdout)
+        self.assertIn("open인데 supports·weakens 근거 있음", r_mix.stdout)
+
+        # 4. Explicit `--status open` with `--supported-by` respects `open` and emits advisory warning
+        r_exp = self.rgraph("add", "claim", "explicit-open-claim", "--under", "data-q", "--title", "명시적 열린 주장",
+                            "--text", "초기 지지 근거는 있으나 추가 검증이 필요하다.",
+                            "--status", "open", "--supported-by", "compare-sources", session=SID)
+        self.assertEqual(r_exp.returncode, 0, r_exp.stderr)
+        self.assertIn("추가함: Claim `explicit-open-claim` [open]", r_exp.stdout)
+        self.assertIn("open인데 supports 근거 있음", r_exp.stdout)
+
+        # 5. `set <open-claim> --supported-by` and `outcome --supports <open-claim>` both emit the same check warning
+        self.rgraph("add", "claim", "later-supported", "--under", "data-q", "--title", "추후 지지 주장",
+                    "--text", "추가 실험 후 판정할 가설.", session=SID)
+        r_set = self.rgraph("set", "later-supported", "--supported-by", "compare-sources", session=SID)
+        self.assertEqual(r_set.returncode, 0, r_set.stderr)
+        self.assertIn("수정함: Claim `later-supported` [open]", r_set.stdout)
+        self.assertIn("open인데 supports 근거 있음", r_set.stdout)
+
+        r_out = self.rgraph("outcome", "fetch-more-stations", "추가 관측소 검증 완료.",
+                            "--supports", "later-supported", session=SID)
+        self.assertEqual(r_out.returncode, 0, r_out.stderr)
+        self.assertIn("`later-supported` open인데 supports 근거 있음", r_out.stdout)
+
+        # 6. Text-only `--amend` on an outcome bearing on an `open` Claim still emits the advisory
+        r_amend = self.rgraph("outcome", "fetch-more-stations", "보정된 관측소 검증 완료.",
+                              "--amend", "1", session=SID)
+        self.assertEqual(r_amend.returncode, 0, r_amend.stderr)
+        self.assertIn("`later-supported` open인데 supports 근거 있음", r_amend.stdout)
+
+        # 7. Duplicate `--was` alias already owned by another record is rejected without writing
+        self.assertEqual(self.rgraph("set", "later-supported", "--was", "shared-old", session=SID).returncode, 0)
+        before = Path(self.graph).read_text(encoding="utf-8")
+        r_dup_was = self.rgraph("add", "claim", "alias-clash", "--under", "data-q", "--title", "별칭 충돌",
+                                "--text", "이미 쓰인 별칭을 재선언한다.", "--was", "shared-old",
+                                "--supported-by", "compare-sources", session=SID)
+        self.assertEqual(r_dup_was.returncode, 1)
+        self.assertIn("was의 `shared-old`가 `later-supported`와 겹침", r_dup_was.stderr)
+        self.assertEqual(Path(self.graph).read_text(encoding="utf-8"), before)
+
+    def test_subcommand_parse_errors_show_subcommand_usage(self):
+        # 1. `add` with unrecognized flags prints `add` usage (not TOP_USAGE)
+        r_add = self.rgraph("add", "run-1", "--type", "experiment", "--parent", "data-q",
+                            "--title", "테스트", "--about", "설명")
+        self.assertEqual(r_add.returncode, 2)
+        self.assertIn("usage: rgraph add ", r_add.stderr)
+        self.assertIn("rgraph add: error: unrecognized arguments:", r_add.stderr)
+        self.assertNotIn("{init,on,off,", r_add.stderr)
+
+        # 2. `outcome` with unrecognized flag prints `outcome` usage (not TOP_USAGE)
+        r_out = self.rgraph("outcome", "fetch-more-stations", "--done", "--outcome", "완료.")
+        self.assertEqual(r_out.returncode, 2)
+        self.assertIn("usage: rgraph outcome ", r_out.stderr)
+        self.assertIn("work [text]", r_out.stderr)
+        self.assertNotIn("{init,on,off,", r_out.stderr)
+
+        # 3. `add` with extra positional text prints `add` usage showing `--text TEXT`
+        r_pos = self.rgraph("add", "work", "run-1", "--under", "data-q", "--title", "실험", "본문 문장")
+        self.assertEqual(r_pos.returncode, 2)
+        self.assertIn("usage: rgraph add ", r_pos.stderr)
+        self.assertIn("--text TEXT", r_pos.stderr)
+        self.assertNotIn("{init,on,off,", r_pos.stderr)
+
+        # 4. Missing option value before a `--flag` is rejected without writing, while `=`, negative numbers, and flag strings work
+        before = Path(self.graph).read_text(encoding="utf-8")
+        r_miss1 = self.rgraph("outcome", "fetch-more-stations", "완료.", "--detail", "--done")
+        self.assertEqual(r_miss1.returncode, 2)
+        self.assertIn("usage: rgraph outcome ", r_miss1.stderr)
+        self.assertIn("argument --detail: expected one argument", r_miss1.stderr)
+        r_miss2 = self.rgraph("set", "fetch-more-stations", "--title", "--bogus")
+        self.assertEqual(r_miss2.returncode, 2)
+        self.assertIn("usage: rgraph set ", r_miss2.stderr)
+        self.assertIn("argument --title: expected one argument", r_miss2.stderr)
+        self.assertEqual(Path(self.graph).read_text(encoding="utf-8"), before)
+
+        self.assertEqual(self.rgraph("set", "fetch-more-stations", "--title=--literal").returncode, 0)
+        self.assertEqual(self.rgraph("outcome", "fetch-more-stations", "완료.",
+                                     "--detail", "-0.5pp 감소", "--detail", "--lr 1e-4 --bs 64").returncode, 0)
+
+    def test_help_and_rules_list_valid_statuses_and_shows_directions(self):
+        for cmd in (("set", "--help"), ("add", "--help"), ("rules",)):
+            r = self.rgraph(*cmd)
+            self.assertEqual(r.returncode, 0, (cmd, r.stderr))
+            for marker in ("open|parked|settled|dropped", "open|supported|weakened|refuted",
+                           "planned|running|done|parked|dropped", "made|pending|declined|reversed"):
+                self.assertIn(marker, r.stdout, (cmd, marker))
+
+        for cmd in (("outcome", "--help"), ("rules",)):
+            r = self.rgraph(*cmd)
+            self.assertEqual(r.returncode, 0, (cmd, r.stderr))
+            self.assertIn("<supports|weakens|context>|경로|설명", r.stdout, cmd)
+
+        # `--shows` bare path, missing-dir 2-part input, and invalid dir all fail cleanly without corrupting examples
+        for bad_val in ("figs/plot.png", "figs/plot.png|핵심 비교", "chart|figs/plot.png|비교"):
+            r = self.rgraph("outcome", "fetch-more-stations", "완료.", "--shows", bad_val)
+            self.assertEqual(r.returncode, 1, bad_val)
+            self.assertIn("<supports|weakens|context>|<경로>|<설명>", r.stderr, bad_val)
+            self.assertNotIn("supports|핵심 비교|", r.stderr, bad_val)
+
+    def test_empty_amend_and_expect_hash_are_rejected_and_show_hash_round_trips(self):
+        self.turn_on(SID, "data-q")
+        for i in range(1, 8):
+            self.assertEqual(self.rgraph("outcome", "fetch-more-stations", f"실험 결과 v{i}.",
+                                         "--at", "2026-12-01", session=SID).returncode, 0)
+        before = Path(self.graph).read_text(encoding="utf-8")
+
+        # Empty `--expect-hash ""` (e.g. failed parse from folded `show`) and empty `--amend ""` must fail without writing
+        r_empty_hash = self.rgraph("outcome", "fetch-more-stations", "v1-덮어쓰기.",
+                                   "--amend", "1", "--expect-hash", "", session=SID)
+        self.assertEqual(r_empty_hash.returncode, 1)
+        self.assertIn("--expect-hash", r_empty_hash.stderr)
+
+        r_empty_amend = self.rgraph("outcome", "fetch-more-stations", "v8-오추가.",
+                                    "--amend", "", session=SID)
+        self.assertEqual(r_empty_amend.returncode, 1)
+        self.assertIn("--amend", r_empty_amend.stderr)
+        self.assertEqual(Path(self.graph).read_text(encoding="utf-8"), before)
+
+        # Round-trip a visible hash from default `show` (#2) into a numbered amendment
+        shown = self.rgraph("show", "fetch-more-stations", session=SID).stdout
+        m = re.search(r"outcome #2 \[([0-9a-f]+)\]:", shown)
+        self.assertIsNotNone(m, shown)
+        r_ok = self.rgraph("outcome", "fetch-more-stations", "실험 결과 v2-보정.",
+                           "--amend", "2", "--expect-hash", m.group(1), session=SID)
+        self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+        self.assertIn("outcome #2 수정함:", r_ok.stdout)
+
     def test_ref_splits_comma_joined_paths_unless_literal_file_exists(self):
         self.turn_on(SID, "data-q")
         # 1. Comma-joined non-existent paths split into individual refs on outcome, add, and set

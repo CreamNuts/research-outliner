@@ -261,6 +261,49 @@ class ShowTest(ProjectCase):
         self.assertIn("`stations`: 그래프에 없음 (비슷한 id:", text)
         self.assertEqual(self.log(k)[-1]["ids"], ["compare-sources"])
 
+    def test_show_folds_long_position_and_outcome_histories_unless_full(self):
+        # data-q starts with 2 positions; at 6 total no fold, at 7 folds 1, at 14 folds 8 (latest 6 shown)
+        for i in range(1, 5):
+            self.rgraph("position", "data-q", f"입장 갱신 차수 #{i}.", "--at", f"2026-12-{i:02d}")
+        at_limit_q = self.rgraph("show", "data-q").stdout
+        self.assertNotIn("이전 position", at_limit_q)
+
+        for i in range(5, 13):
+            self.rgraph("position", "data-q", f"입장 갱신 차수 #{i}.", "--at", f"2026-12-{i:02d}")
+        folded_q = self.rgraph("show", "data-q").stdout
+        self.assertIn("… 이전 position 8건 생략 — rgraph show data-q --full", folded_q)
+        self.assertIn("입장 갱신 차수 #12.", folded_q)
+        self.assertIn("입장 갱신 차수 #7.", folded_q)
+        self.assertNotIn("입장 갱신 차수 #6.", folded_q)
+        full_q = self.rgraph("show", "--full", "data-q").stdout
+        self.assertNotIn("이전 position", full_q)
+        self.assertIn("입장 갱신 차수 #1.", full_q)
+        self.assertIn("입장 갱신 차수 #12.", full_q)
+
+        # fetch-more-stations: outcome #1 links to `hidden-claim`, #7 links to `visible-claim`
+        self.rgraph("add", "claim", "hidden-claim", "--under", "data-q", "--title", "숨김 주장", "--text", "초기 주장.")
+        self.rgraph("add", "claim", "visible-claim", "--under", "data-q", "--title", "최근 주장", "--text", "최근 주장.")
+        self.rgraph("outcome", "fetch-more-stations", "실험 결과 차수 #1.", "--at", "2026-12-01", "--supports", "hidden-claim")
+        for i in range(2, 7):
+            self.rgraph("outcome", "fetch-more-stations", f"실험 결과 차수 #{i}.", "--at", f"2026-12-{i:02d}")
+        at_limit_w = self.rgraph("show", "fetch-more-stations").stdout
+        self.assertNotIn("이전 outcome", at_limit_w)
+        self.assertIn("`hidden-claim`", at_limit_w)
+
+        self.rgraph("outcome", "fetch-more-stations", "실험 결과 차수 #7.", "--at", "2026-12-07", "--supports", "visible-claim")
+        folded_w = self.rgraph("show", "fetch-more-stations").stdout
+        self.assertIn("… 이전 outcome 1건 생략 — rgraph show fetch-more-stations --full", folded_w)
+        self.assertIn("outcome #2 [", folded_w)
+        self.assertIn("outcome #7 [", folded_w)
+        self.assertNotIn("outcome #1 [", folded_w)
+        self.assertIn("`visible-claim`", folded_w)
+        self.assertNotIn("`hidden-claim`", folded_w)
+        full_w = self.rgraph("show", "--full", "fetch-more-stations").stdout
+        self.assertNotIn("이전 outcome", full_w)
+        self.assertIn("outcome #1 [", full_w)
+        self.assertIn("outcome #7 [", full_w)
+        self.assertIn("`hidden-claim`", full_w)
+
 
 class ModeContextTest(BigCase):
     def test_rules_outline_and_scopes_fit_the_hook_budget(self):

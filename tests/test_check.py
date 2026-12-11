@@ -182,6 +182,38 @@ class CheckTest(ProjectCase):
         self.assertIn("루트 (`root-q`) [open] 2026-01-12 입장 [낡음]", ol)
         self.assertNotIn("중간 (`mid-q`) [open] 2026-01-19 입장 [낡음]", ol)
 
+    def test_open_claim_with_bears_advisory_warning_and_grouping(self):
+        p = Path(self.tmp) / "open_bears.jsonl"
+        lines = [
+            {"schema": "research-graph/v3", "project": "open-bears"},
+            {"id": "root-q", "kind": "Question", "title": "루트", "text": "루트?", "status": "open", "at": "2026-01-01",
+             "positions": [{"at": "2026-01-10", "text": "최신 입장."}]},
+            {"id": "w1", "kind": "Work", "title": "실험 1", "text": "실험.", "status": "done", "at": "2026-01-10",
+             "under": "root-q", "outcomes": [{
+                 "at": "2026-01-10", "text": "결과.",
+                 "bears": [{"dir": "supports", "claim": f"oc-{i}"} for i in range(6)],
+             }]},
+        ]
+        for i in range(6):
+            lines.append({
+                "id": f"oc-{i}", "kind": "Claim", "title": f"열린 주장 {i}", "text": f"주장 {i}.",
+                "status": "open", "at": "2026-01-10", "under": "root-q",
+            })
+        p.write_text("\n".join(json.dumps(x, ensure_ascii=False) for x in lines) + "\n")
+
+        compact = run("--graph", p, "check")
+        self.assertEqual(compact.returncode, 0, compact.stdout)
+        self.assertIn("open Claim에 bears 근거 있음 (상태 갱신 검토) 6건:", compact.stdout)
+        expanded = run("--graph", p, "check", "--all")
+        self.assertEqual(expanded.returncode, 0, expanded.stdout)
+        for i in range(6):
+            self.assertIn(f"`oc-{i}` open인데 supports 근거 있음", expanded.stdout)
+
+        scoped = run("--graph", p, "check", "--ids", "oc-0", "--all")
+        self.assertEqual(scoped.returncode, 0, scoped.stdout)
+        self.assertIn("`oc-0` open인데 supports 근거 있음", scoped.stdout)
+        self.assertNotIn("`oc-1`", scoped.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

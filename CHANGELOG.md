@@ -4,6 +4,28 @@ All notable changes to the `research` plugin and `rgraph` CLI are documented in 
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.0.5] - 2026-12-11
+
+Focused on CLI boundary safety, Claim evidence-to-status consistency, bounded `rgraph show` history output, and single-source help/rules rendering.
+
+### Added
+
+- **Advisory warnings for `open` Claims with linked evidence**: `rgraph check` (grouped cleanly at ≥5 records unless `--all`, and surfaced on scoped `rgraph check --ids <id> --all`) and write commands (`add`, `set`, `outcome`, and `outcome --amend`, including text-only amendments) now warn when an `open` Claim already has `supports`/`weakens` `bears` pointing to it.
+- **Duplicate `was` alias validation**: `rgraph check` and write validation now reject records whose `was` alias collides with another record's `id` or `was` entry.
+
+### Changed
+
+- **Automatic `Claim` status inference on `rgraph add claim`**: Omitting `--status` when linking single-direction evidence (`--supported-by` or `--weakened-by`) infers `supported` or `weakened` directly from the resolved graph (`supports_weakens`); mixed evidence stays `open` with an advisory warning.
+- **Bounded default history in `rgraph show`**: Default `rgraph show` now displays the latest 6 `positions` and 6 `outcomes` (and limits outcome-derived `이어진 기록:` links to the visible window) while preserving real 1-based `#N` numbers and `[hash]` tags; `rgraph show --full` renders the full history and linked records.
+- **Single-source status & `--shows` guidance**: `add --help`, `set --help`, `rgraph rules`, `rules_compact`, and `--shows` parse errors now render valid per-kind statuses and `<supports|weakens|context>` directions directly from `graph::KINDS` and `graph::SHOWS_DIRECTIONS`, and `--amend` help/errors point to `rgraph show --full`.
+
+### Fixed
+
+- **Empty `--amend ""` and `--expect-hash ""` silently treated as omitted**: Explicit empty values on `--amend` or `--expect-hash` now exit 1 without touching `graph.jsonl`, preventing unchecked overwrites when a caller extracts an empty hash from folded `show` output.
+- **Subcommand parse errors printing top-level usage & swallowed flags**: Unrecognized arguments on subcommands now print that subcommand's own usage instead of `TOP_USAGE`, and missing option values followed by another `--flag` or `-h` token are rejected without storing the flag as data (while preserving `--opt=--literal`, negative numeric values, and quoted multi-word flag strings).
+- **Late or misleading `--shows` validation**: Invalid `--shows` values (including bare paths and 2-part `path|caption` inputs missing `dir`) now fail immediately at CLI parse time with the canonical `<supports|weakens|context>|<경로>|<설명>` format.
+- **No-outcome recovery hint on newly added Claims**: When `--supported-by`/`--weakened-by` targets a `Work` with no outcomes yet, the error hint now advises recording the outcome first before re-linking, so the suggested command succeeds for both `add` and `set`.
+
 ## [0.0.4] - 2026-12-10
 
 Focused on CLI ergonomics, combined stdout budgeting for `rgraph on`/`brief`, atomic claim-to-work evidence linking, and cleaner staleness/budget signals on deep multi-day graphs.

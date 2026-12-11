@@ -38,6 +38,10 @@ pub fn kind(name: &str) -> Option<&'static Kind> {
     KINDS.iter().find(|k| k.name.eq_ignore_ascii_case(name))
 }
 
+pub fn status_summary() -> String {
+    KINDS.iter().map(|k| format!("{}: {}", k.name, k.statuses.join("|"))).collect::<Vec<_>>().join(" · ")
+}
+
 static DATE_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^\d{4}-\d{2}-\d{2}$").unwrap());
 static ID_RE: LazyLock<Regex> = LazyLock::new(|| Regex::new(r"^[a-z0-9][a-z0-9._-]*$").unwrap());
 

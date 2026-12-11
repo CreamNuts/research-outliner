@@ -1,7 +1,7 @@
 연구 모드가 켜졌습니다 (질문 {question}). 그래프 `{graph}` — 직접 Edit 금지, 반드시 CLI로만 읽고 씁니다 (`CLI={rgraph}`):
 - 읽기: {rgraph} scope <질문 id> · `CLI outline` · `CLI show <id>…` · `CLI where` · `CLI brief [질문]` · `CLI rules`
 - 쓰기: `CLI add <question|claim|work|decision> <id> --title "짧은 제목" --text "…" --under <질문> [--supported-by <work>] [옵션]`
-       `CLI outcome <work-id> "…" [--supports <claim>] [--weakens <claim>] [--shows "dir|경로|설명"] [--ref <경로>] [--detail "세부"] [--done]`
+       `CLI outcome <work-id> "…" [--supports <claim>] [--weakens <claim>] [--shows "<{shows_dirs}>|경로|설명"] [--ref <경로>] [--detail "세부"] [--done]`
        `CLI outcome <work-id> --amend <번호> ["…"] [--supports <claim>] [--expect-hash <hash>]`
        `CLI position <question-id> "…"` · `CLI set <id> [--status S] [--supported-by <work>] [--why "…"] [--by user] [--on <id>] [--uses <id>] [--ref <경로>] [--append-detail "…"]`
 

@@ -2,11 +2,12 @@
 파일을 직접 Edit하지 말고 반드시 아래 CLI로만 읽고 씁니다 (`CLI={rgraph}`):
 - 읽기: {rgraph} scope <질문 id> · `CLI outline` · `CLI show <id>…` · `CLI where` · `CLI brief [질문]`
 - 쓰기: {rgraph} add <question|claim|work|decision> <id> --title "짧은 제목" --text "…" --under <질문> [옵션]
-         (Claim 근거 연결: `--supported-by <work>` / `--weakened-by <work>`, 반복 가능)
-       `CLI outcome <work-id> "…" [--supports <claim>] [--weakens <claim>] [--shows "dir|경로|설명"] [--ref <경로>] [--detail "세부 수치"] [--done]`
-         (기존 결과 보정·근거 추가: `CLI outcome <work-id> --amend <번호> ["…"] [--supports <claim>] [--expect-hash <hash>]`, `show`로 #번호·[hash] 확인)
+         (Claim 근거 연결: `--supported-by <work>` / `--weakened-by <work>`, `--status` 생략 시 단일 방향 근거면 supported/weakened 자동 설정, 반복 가능)
+       `CLI outcome <work-id> "…" [--supports <claim>] [--weakens <claim>] [--shows "<{shows_dirs}>|경로|설명"] [--ref <경로>] [--detail "세부 수치"] [--done]`
+         (기존 결과 보정·근거 추가: `CLI outcome <work-id> --amend <번호> ["…"] [--supports <claim>] [--expect-hash <hash>]`, `show --full`로 #번호·[hash] 확인)
        `CLI position <question-id> "…"`
        `CLI set <id> [--title "…"] [--status <상태>] [--supported-by <work>] [--why "…"] [--by user] [--on <id>] [--uses <id>] [--ref <경로>] [--append-detail "…"]`
+         (유효 상태 — {statuses})
 
 다음 다섯 순간에는 요청이 없어도 CLI로 그래프에 기록합니다.
 1. 작업을 시작할 때: `add work` (`--title "…" --status running --need "…" --expect "…"`). 판정(Go/No-Go)이나 관문(Gate)이 갈리는 실행 단위마다 별도 Work로 나눕니다.

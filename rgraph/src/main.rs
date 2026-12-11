@@ -41,7 +41,7 @@ positional arguments:
     rules               현재 대화의 연구 모드 규칙만 읽기 전용으로 출력
     outline             질문 지도
     scope               한 질문의 범위
-    show                기록 상세 (기본 body/detail 접음, --full로 전부)
+    show                기록 상세 (기본 긴 본문·이전 이력 접음, --full로 전부)
     where               현재 대화의 프로젝트 내 위치·목적·접점 (--json [--compact])
     brief               연구 모드를 켜지 않고 읽기 전용으로 지도·활성 최전선·핵심 현황 출력
     add                 새 기록 추가 (question|claim|work|decision)
@@ -99,7 +99,7 @@ const SPECS: [Spec; 18] = [
     spec("scope", &[("question", Nargs::One)], &["--full"], &[], "usage: rgraph scope [-h] [--graph GRAPH] [--full] question\n",
          "  question\n", "  --full         예산 없이 전부\n"),
     spec("show", &[("ids", Nargs::Some)], &["--full"], &[], "usage: rgraph show [-h] [--graph GRAPH] [--full] ids [ids ...]\n",
-         "  ids\n", "  --full         body/detail 전문 포함\n"),
+         "  ids\n", "  --full         body/detail 전문 및 전체 position·outcome 이력 포함\n"),
     spec("where", &[], &["--json", "--compact"], &[], "usage: rgraph where [-h] [--graph GRAPH] [--json] [--compact]\n",
          "", "  --json         JSON으로 출력 (research-where·research-explain 스킬용)\n  --compact      --json과 함께 사용: 중복 제거 + 9 KB 하드 상한\n"),
     spec("brief", &[("question", Nargs::Any)], &[], &[], "usage: rgraph brief [-h] [--graph GRAPH] [question ...]\n",
@@ -107,19 +107,19 @@ const SPECS: [Spec; 18] = [
     spec("add", &[("kind", Nargs::One), ("id", Nargs::One)], &[], RECORD_OPTS,
          "usage: rgraph add [-h] [--graph GRAPH] kind id [--title TITLE] --text TEXT [--under Q] ...\n",
          "  kind           question|claim|work|decision\n  id             소문자 kebab-case id\n",
-         "  --title TITLE  짧은 제목 (2~6단어, 30자 이하 권장, 40자 초과 시 경고)\n  --text TEXT    한 문장 (90자 이하 권장, 최대 160자)\n  --under Q      속한 Question id\n  --status S     상태\n  --supported-by W Claim 전용: 이 Claim을 지지하는 Work id (해당 Work 최신 outcome에 supports 연결, 반복 가능)\n  --weakened-by W  Claim 전용: 이 Claim을 약화하는 Work id (해당 Work 최신 outcome에 weakens 연결, 반복 가능)\n  --need/--expect/--by/--why/--on/--replaces/--uses/--ref/--was/--body/--detail\n"),
+         "  --title TITLE  짧은 제목 (2~6단어, 30자 이하 권장, 40자 초과 시 경고)\n  --text TEXT    한 문장 (90자 이하 권장, 최대 160자)\n  --under Q      속한 Question id\n  --supported-by W Claim 전용: 지지 근거 Work id 연결 (--status 생략 시 supported 자동 설정, 반복 가능)\n  --weakened-by W  Claim 전용: 약화 근거 Work id 연결 (--status 생략 시 weakened 자동 설정, 반복 가능)\n  --need/--expect/--by/--why/--on/--replaces/--uses/--ref/--was/--body/--detail\n"),
     spec("outcome", &[("work", Nargs::One), ("text", Nargs::Optional)], &["--done", "--no-keep-detail"],
          &["--at", "--supports", "--weakens", "--shows", "--ref", "--detail", "--amend", "--expect-hash"],
          "usage: rgraph outcome [-h] [--graph GRAPH] [--amend N] [--expect-hash H] [--done] [--supports C] [--weakens C] [--shows S] [--detail TEXT] work [text]\n",
          "  work           Work id\n  text           결과 한 문장 (--amend에서는 생략 가능)\n",
-         "  --amend N      기존 outcome #N(1부터, `rgraph show` 확인)을 제자리 수정\n  --expect-hash  --amend 대상의 [hash] 확인값 (동시 수정 충돌 방지)\n  --no-keep-detail --amend 문장 교체 시 원문을 detail에 보존하지 않음\n  --done         Work status를 done으로 변경\n  --supports C   지지하는 Claim id (반복 가능)\n  --weakens C    약화하는 Claim id (반복 가능)\n  --shows S      `dir|path|caption` (반복 가능)\n  --ref PATH     참고 보고서/로그 경로 (반복 가능)\n  --detail TEXT  세부 수치·플래그 (기존 detail 뒤에 덧붙임)\n"),
+         "  --amend N      기존 outcome #N(1부터, `rgraph show --full` 확인)을 제자리 수정\n  --expect-hash  --amend 대상의 [hash] 확인값 (동시 수정 충돌 방지)\n  --no-keep-detail --amend 문장 교체 시 원문을 detail에 보존하지 않음\n  --done         Work status를 done으로 변경\n  --supports C   지지하는 Claim id (반복 가능)\n  --weakens C    약화하는 Claim id (반복 가능)\n  --shows S      `<supports|weakens|context>|경로|설명` (반복 가능)\n  --ref PATH     참고 보고서/로그 경로 (반복 가능)\n  --detail TEXT  세부 수치·플래그 (기존 detail 뒤에 덧붙임)\n"),
     spec("position", &[("question", Nargs::One), ("text", Nargs::One)], &[], &["--at"],
          "usage: rgraph position [-h] [--graph GRAPH] [--at DATE] question text\n",
          "  question       Question id\n  text           현재 입장 문장\n", "  --at DATE      YYYY-MM-DD\n"),
     spec("set", &[("id", Nargs::One)], &[], RECORD_OPTS,
          "usage: rgraph set [-h] [--graph GRAPH] id [--status S] [--title TITLE] [--text TEXT] [--append-detail TEXT] ...\n",
          "  id             대상 기록 id\n",
-         "  --supported-by W Claim 전용: 지지 근거 Work id를 해당 Work 최신 outcome에 연결 (반복 가능)\n  --weakened-by W  Claim 전용: 약화 근거 Work id를 해당 Work 최신 outcome에 연결 (반복 가능)\n  --status/--title/--text/--under/--need/--expect/--by/--why/--on/--replaces/--uses/--ref/--was/--body/--detail/--append-detail\n"),
+         "  --supported-by W Claim 전용: 지지 근거 Work id를 해당 Work 최신 outcome에 연결 (반복 가능)\n  --weakened-by W  Claim 전용: 약화 근거 Work id를 해당 Work 최신 outcome에 연결 (반복 가능)\n  --title/--text/--under/--need/--expect/--by/--why/--on/--replaces/--uses/--ref/--was/--body/--detail/--append-detail\n"),
     spec("check", &[], &["--all"], &["--ids"], "usage: rgraph check [-h] [--graph GRAPH] [--ids IDS] [--all]\n",
          "", "  --ids IDS      쉼표로 구분한 id만\n  --all          묶인 권고와 조상 낡음 경고를 모두 펼쳐서 출력\n"),
     spec("splice", &[("fragments", Nargs::Some)], &[], &["--expect-hash"],
@@ -138,8 +138,13 @@ const SPECS: [Spec; 18] = [
 fn help(s: &Spec) -> String {
     let w = if s.name == "hook" { 22 } else { 15 };
     let positional = if s.positional_help.is_empty() { String::new() } else { format!("\npositional arguments:\n{}", s.positional_help) };
-    format!("{}{positional}\noptions:\n  {:<w$}show this help message and exit\n  {:<w$}graph.jsonl 경로 (없으면 이 대화의 그래프, 그다음 작업 폴더에서 찾음)\n{}",
-            s.usage, "-h, --help", "--graph GRAPH", s.option_help)
+    let statuses = if s.options.contains(&"--status") {
+        format!("  {:<w$}상태 ({})\n", "--status S", graph::status_summary())
+    } else {
+        String::new()
+    };
+    format!("{}{positional}\noptions:\n  {:<w$}show this help message and exit\n  {:<w$}graph.jsonl 경로 (없으면 이 대화의 그래프, 그다음 작업 폴더에서 찾음)\n{}{}",
+            s.usage, "-h, --help", "--graph GRAPH", statuses, s.option_help)
 }
 
 fn usage_error(usage: &str, prog: &str, msg: &str) -> ! {
@@ -237,11 +242,11 @@ fn parse_args(argv: &[String]) -> Args {
             let value = match inline {
                 Some(v) => v,
                 None => match args.get(j) {
-                    Some(v) => {
+                    Some(v) if !(v == "-h" || (v.starts_with("--") && !v.contains(char::is_whitespace))) => {
                         j += 1;
                         v.clone()
                     }
-                    None => usage_error(spec.usage, &prog, &format!("argument {opt}: expected one argument")),
+                    _ => usage_error(spec.usage, &prog, &format!("argument {opt}: expected one argument")),
                 },
             };
             if opt == "--graph" {
@@ -291,7 +296,7 @@ fn parse_args(argv: &[String]) -> Args {
         } else {
             ""
         };
-        usage_error(TOP_USAGE, "rgraph", &format!("unrecognized arguments: {}{hint}", unknown.join(" ")));
+        usage_error(spec.usage, &prog, &format!("unrecognized arguments: {}{hint}", unknown.join(" ")));
     }
     a
 }
@@ -405,8 +410,11 @@ fn parse_replace(raw: &str) -> Result<Replace> {
 
 fn parse_show(raw: &str) -> Result<Show> {
     let parts: Vec<&str> = raw.splitn(3, '|').map(base::strip).collect();
-    if parts.len() < 2 || parts[1].is_empty() {
-        return Err(Error::cli(format!("--shows 형식이 잘못됨: `{raw}` (`supports|weakens|context | 경로 | 설명`)")));
+    if parts.len() < 2 || parts[1].is_empty() || !graph::SHOWS_DIRECTIONS.contains(&parts[0]) {
+        let dirs = graph::SHOWS_DIRECTIONS.join("|");
+        return Err(Error::cli(format!(
+            "--shows 형식이 잘못됨: `{raw}` (`<{dirs}>|<경로>|<설명>`, 예: `supports|figs/plot.png|핵심 비교`)"
+        )));
     }
     Ok(Show {
         dir: parts[0].to_string(),
@@ -563,9 +571,8 @@ fn attach_claim_evidence(g: &mut graph::Graph, claim_id: &str, a: &Args) -> Resu
             return Err(Error::cli(format!("{flag}의 `{wid}`는 Work가 아닙니다 ({})", wrec.kind)));
         }
         if wrec.outcomes.is_empty() {
-            let outcome_flag = if dir == "supports" { "--supports" } else { "--weakens" };
             return Err(Error::cli(format!(
-                "{flag}의 Work `{wid}`에 아직 outcome이 없습니다 — 먼저 `rgraph outcome {wid} \"…\" {outcome_flag} {claim_id}`로 결과를 기록하세요"
+                "{flag}의 Work `{wid}`에 아직 outcome이 없습니다 — 먼저 `rgraph outcome {wid} \"…\"`로 결과를 기록한 뒤 다시 연결하세요"
             )));
         }
         resolved.push((wid, dir));
@@ -608,7 +615,7 @@ fn validate_and_save_many(
         return Err(Error::cli(format!("`{primary_id}` 저장 거부: {}", msgs.join("; "))));
     }
     g.write_atomic(path)?;
-    Ok(check::write_warnings(g, primary_id, check_title, check_text))
+    Ok(check::write_warnings(g, &[primary_id.to_string()], check_title, check_text))
 }
 
 fn validate_and_save(g: &mut graph::Graph, path: &str, id: &str, check_title: bool, check_text: bool) -> Result<Vec<check::Violation>> {
@@ -1119,6 +1126,13 @@ fn cmd_add(a: &Args) -> Result<i32> {
     g.reindex();
 
     let linked = attach_claim_evidence(&mut g, &id, a)?;
+    if a.option("--status").is_none() && !linked.is_empty() {
+        match g.supports_weakens(&id) {
+            (s, 0) if s > 0 => g.records.get_mut(&id).unwrap().status = "supported".to_string(),
+            (0, w) if w > 0 => g.records.get_mut(&id).unwrap().status = "weakened".to_string(),
+            _ => {}
+        }
+    }
     let extra_ids: Vec<String> = linked.iter().map(|(w, _, _)| w.clone()).collect();
     let warns = validate_and_save_many(&mut g, &graph_path, &id, &extra_ids, true, true)?;
     let after_hash = graph::file_fingerprint(&graph_path);
@@ -1160,8 +1174,26 @@ fn cmd_outcome(a: &Args) -> Result<i32> {
     let graph_path = resolve_graph(a.graph.as_deref(), &caller)?;
     let want = clean_id(a.one("work").unwrap_or(""));
     let body_opt = a.one("text").map(base::strip).filter(|s| !s.is_empty()).map(str::to_string);
-    let amend_raw = a.option("--amend").map(base::strip).filter(|s| !s.is_empty());
-    let expect_hash = a.option("--expect-hash").map(base::strip).filter(|s| !s.is_empty());
+    let amend_raw = match a.option("--amend") {
+        Some(v) => {
+            let s = base::strip(v);
+            if s.is_empty() {
+                return Err(Error::cli("--amend 값이 비어 있습니다 (1부터 번호 또는 `latest`)"));
+            }
+            Some(s)
+        }
+        None => None,
+    };
+    let expect_hash = match a.option("--expect-hash") {
+        Some(v) => {
+            let s = base::strip(v);
+            if s.is_empty() {
+                return Err(Error::cli("--expect-hash 값이 비어 있습니다 (`rgraph show <id> --full`로 [hash]를 확인하세요)"));
+            }
+            Some(s)
+        }
+        None => None,
+    };
     if amend_raw.is_none() && body_opt.is_none() {
         return Err(Error::cli("outcome 문장이 비어 있습니다"));
     }
@@ -1202,7 +1234,7 @@ fn cmd_outcome(a: &Args) -> Result<i32> {
         let idx = if amend_spec.eq_ignore_ascii_case("latest") {
             if len > 1 && expect_hash.is_none() {
                 return Err(Error::cli(format!(
-                    "`{id}`에 outcome이 {len}건 있습니다. 동시 추가 충돌을 막으려면 `--amend <번호>`(1~{len}, `rgraph show {id}` 확인) 또는 `--expect-hash`를 지정하세요"
+                    "`{id}`에 outcome이 {len}건 있습니다. 동시 추가 충돌을 막으려면 `--amend <번호>`(1~{len}, `rgraph show {id} --full` 확인) 또는 `--expect-hash`를 지정하세요"
                 )));
             }
             len - 1
@@ -1226,7 +1258,7 @@ fn cmd_outcome(a: &Args) -> Result<i32> {
         if let Some(want_h) = expect_hash {
             if want_h.len() < 4 || !cur_hash.starts_with(want_h) {
                 return Err(Error::cli(format!(
-                    "`{id}` outcome #{} 내용이 그동안 바뀌었습니다 (기대 `{want_h}`, 현재 `{cur_hash}`) — `rgraph show {id}`로 다시 확인하세요",
+                    "`{id}` outcome #{} 내용이 그동안 바뀌었습니다 (기대 `{want_h}`, 현재 `{cur_hash}`) — `rgraph show {id} --full`로 다시 확인하세요",
                     idx + 1
                 )));
             }
@@ -1273,7 +1305,9 @@ fn cmd_outcome(a: &Args) -> Result<i32> {
             rec.status = "done".to_string();
         }
         let status = rec.status.clone();
-        let warns = validate_and_save(&mut g, &graph_path, &id, false, false)?;
+        let mut warns = validate_and_save(&mut g, &graph_path, &id, false, false)?;
+        let bear_claims: Vec<String> = g.records[&id].outcomes[idx].bears.iter().map(|b| b.claim.clone()).collect();
+        warns.extend(check::write_warnings(&g, &bear_claims, false, false));
         let after_hash = graph::file_fingerprint(&graph_path);
         log_write_nonfatal(&graph_path, &caller, act.as_ref(), &[id.clone()], after_hash.as_deref());
         say(&format!("outcome #{} 수정함: `{id}` [{status}] ({old_at}, [{new_hash}])", idx + 1));
@@ -1313,7 +1347,9 @@ fn cmd_outcome(a: &Args) -> Result<i32> {
     }
     let status = rec.status.clone();
     let count = rec.outcomes.len();
-    let warns = validate_and_save(&mut g, &graph_path, &id, false, false)?;
+    let mut warns = validate_and_save(&mut g, &graph_path, &id, false, false)?;
+    let bear_claims: Vec<String> = g.records[&id].outcomes.last().unwrap().bears.iter().map(|b| b.claim.clone()).collect();
+    warns.extend(check::write_warnings(&g, &bear_claims, false, false));
     let after_hash = graph::file_fingerprint(&graph_path);
     log_write_nonfatal(&graph_path, &caller, act.as_ref(), &[id.clone()], after_hash.as_deref());
     say(&format!("outcome 추가함: `{id}` [{status}] ({at}, 총 {count}건)"));
@@ -1420,7 +1456,7 @@ fn cmd_check(a: &Args) -> Result<i32> {
     let ids: Option<Vec<String>> = a.option("--ids").filter(|s| !s.is_empty())
         .map(|s| s.split(',').map(clean_id).filter(|i| !i.is_empty()).collect());
     let problems = check::check(&g, ids.as_deref());
-    let warns = if ids.is_none() { check::warnings(&g, None) } else { Vec::new() };
+    let warns = if ids.is_none() || a.flag("--all") { check::warnings(&g, ids.as_deref()) } else { Vec::new() };
     acting(&graph, &caller)?;
     for p in &problems {
         say(&p.to_string());
