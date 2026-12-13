@@ -75,13 +75,13 @@ Common fields on every record:
 
 Kind-specific fields:
 - **Question**:
-  - `"positions": [{"at": "YYYY-MM-DD", "text": "..."}]` (oldest first)
+  - `"positions": [{"at": "YYYY-MM-DD", "text": "..."}]` (oldest first; `rgraph` also supports optional additive `"ts"`, `"reviewed_at"`, `"reviewed_ts"`, and `"covers"` provenance fields)
 - **Claim**:
   - `"replaces": [{"id": "old-claim-id", "why": "왜 대체했는지 한 줄"}]` (only when replacing another Claim; `"id"` must be an existing Claim id)
 - **Work**:
   - `"need"`: why this run/gate is needed (especially for `running`/`planned`)
-  - `"expect"`: pre-registered expectation, comparison arms, or pass/reject criteria (only if actually pre-registered)
-  - `"outcomes"`: list of dated results (required when `status == "done"`, keep ≤ 5 per Work):
+  - `"expect"`: pre-registered expectation, comparison arms, or pass/reject criteria (only if actually pre-registered; `rgraph` blocks post-outcome edits to `expect`)
+  - `"outcomes"`: list of dated results (required when `status == "done"`, keep ≤ 5 per Work; `rgraph outcome` auto-assigns stable `"id"` such as `"o1"`, `"o2"` and intra-day `"ts"`):
     ```json
     {
       "at": "2026-03-04",

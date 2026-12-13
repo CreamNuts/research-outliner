@@ -123,6 +123,37 @@ pub fn splitlines(s: &str) -> Vec<&str> {
     out
 }
 
+/// JSONL physical lines: split ONLY on LF (`\n`), CRLF (`\r\n`), or bare CR (`\r`), never on
+/// Unicode separators (U+0085, U+2028, U+2029) that are legal inside JSON string literals.
+pub fn split_jsonl_lines(s: &str) -> Vec<&str> {
+    let mut out = Vec::new();
+    let mut start = 0;
+    let bytes = s.as_bytes();
+    let mut i = 0;
+    while i < bytes.len() {
+        match bytes[i] {
+            b'\n' => {
+                out.push(&s[start..i]);
+                i += 1;
+                start = i;
+            }
+            b'\r' => {
+                out.push(&s[start..i]);
+                i += 1;
+                if bytes.get(i) == Some(&b'\n') {
+                    i += 1;
+                }
+                start = i;
+            }
+            _ => i += 1,
+        }
+    }
+    if start < s.len() {
+        out.push(&s[start..]);
+    }
+    out
+}
+
 /// The first `n` code points.
 pub fn take(s: &str, n: usize) -> &str {
     match s.char_indices().nth(n) {
@@ -192,6 +223,48 @@ pub fn realpath(p: &Path) -> PathBuf {
         }
     }
     cur
+}
+
+/// Like `realpath`, but also follows dangling symlink components (such as `dir_a/.graph -> dir_b/.graph`
+/// before `dir_b/.graph` has been created), capped at 40 hops to reject symlink loops.
+pub fn resolve_path_following_dangling(p: &Path) -> Result<PathBuf> {
+    let mut cur = realpath(p);
+    for _ in 0..40 {
+        let mut rebuilt = PathBuf::from("/");
+        let mut followed = false;
+        let comps: Vec<_> = cur.components().collect();
+        for (i, comp) in comps.iter().enumerate() {
+            match comp {
+                Component::RootDir | Component::Prefix(_) | Component::CurDir => {}
+                Component::ParentDir => {
+                    rebuilt.pop();
+                }
+                Component::Normal(name) => {
+                    rebuilt.push(name);
+                    if let Ok(m) = fs::symlink_metadata(&rebuilt) {
+                        if m.file_type().is_symlink() {
+                            let target = fs::read_link(&rebuilt).map_err(|e| Error::os(&e, &rebuilt))?;
+                            let mut next = if target.is_absolute() {
+                                target
+                            } else {
+                                rebuilt.parent().unwrap_or(Path::new("/")).join(target)
+                            };
+                            for rest in &comps[i + 1..] {
+                                next.push(rest.as_os_str());
+                            }
+                            cur = realpath(&next);
+                            followed = true;
+                            break;
+                        }
+                    }
+                }
+            }
+        }
+        if !followed {
+            return Ok(cur);
+        }
+    }
+    Err(Error::cli(format!("심볼릭 링크가 순환합니다: {}", p.display())))
 }
 
 pub fn cwd() -> PathBuf {
@@ -354,6 +427,9 @@ fn write_str(out: &mut String, s: &str) {
             '\t' => out.push_str("\\t"),
             '\u{08}' => out.push_str("\\b"),
             '\u{0c}' => out.push_str("\\f"),
+            '\u{0085}' => out.push_str("\\u0085"),
+            '\u{2028}' => out.push_str("\\u2028"),
+            '\u{2029}' => out.push_str("\\u2029"),
             c if (c as u32) < 0x20 => out.push_str(&format!("\\u{:04x}", c as u32)),
             c => out.push(c),
         }
@@ -535,6 +611,8 @@ mod tests {
     #[test]
     fn lines_and_spaces() {
         assert_eq!(splitlines("a\r\nb\rc\u{2028}d\n"), vec!["a", "b", "c", "d"]);
+        assert_eq!(split_jsonl_lines("a\u{2028}b\u{2029}c\u{0085}d\r\ne\n"), vec!["a\u{2028}b\u{2029}c\u{0085}d", "e"]);
+        assert_eq!(dumps(&Value::String("x\u{2028}y\u{2029}z\u{0085}".into()), false), "\"x\\u2028y\\u2029z\\u0085\"");
         assert_eq!(collapse(" a \t\n b "), " a b ");
         assert_eq!(take("가나다", 2), "가나");
     }

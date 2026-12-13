@@ -34,7 +34,7 @@ Combine two sources:
    - First check whether the output is valid JSON or a CLI error:
      - **Valid JSON with `session != null`:** read `focus[0]` (primary focus; compact emits 1 detailed focus branch, full emits up to 2), `touched_questions` (older/closed branches touched in this session), `milestones` + `milestones_scope`, `key_claims`, `in_session: true` markers on nodes/milestones/claims written in this session (plus `session_written_ids` / `session_writes` in full mode), `browsed`, `other_sessions`, `wrap`, `project_pending`, `roots`, and `omitted` (if anything was trimmed for budget).
        - `milestones_scope` is `focus` when this conversation has a primary focus question: `milestones` and `key_claims` then come only from `focus[0]`'s open subtree. It is `project` when there is no focus: they come from every open branch (never parked/dropped/settled ones).
-     - **Valid JSON with `session: null`:** research mode is off — still draw the dashboard using `roots`/`milestones`/`key_claims` and the current conversation's live direction, and note in a compact footer that research mode is off.
+     - **Valid JSON with `session: null`:** research mode is off — still draw the dashboard using `frontier` (project-level active open leaf branches, when present), `roots`/`milestones`/`key_claims`, and the current conversation's live direction, and note in a compact footer that research mode is off.
      - **Non-JSON CLI error** (e.g. multiple `graph.jsonl` files, unreadable graph, or no `graph.jsonl` yet): note the exact condition cleanly in a compact footer (do NOT mislabel a CLI error as "research mode off") and draw the session compass from live conversation context.
 2. **This conversation's live context** — including what the user and you are actively thinking, investigating, or deciding right now that may not have been recorded in `graph.jsonl` yet. Clearly badge live/unrecorded items (e.g. subtle `진행 중(미기록)` pill) to distinguish them from recorded graph facts.
 
@@ -79,7 +79,7 @@ Write all labels and summaries in the user's language (default Korean when the u
 4. **Next Gate / Open Loops (Bottom — 1 compact block)**
    - Combine only actionable forward-looking items into one tight bottom strip/box:
      - **Next gate / active purpose**: comparison arms & pass/reject criteria (`need` / `expect` of the active `running` or next `planned` Work, plus live unrecorded goal if any).
-     - **`pending_decisions`** of the primary focus waiting on the user (or `project_pending` when there is no focus; note `+k` when `pending_omitted` is set).
+     - **`pending_decisions`** of the primary focus waiting on the user (or `project_pending` when there is no focus; note `+k` when `pending_omitted` or `project_pending_omitted` is set).
      - **`other_sessions`** if active (highlight `overlap: true` with a `--warning` pill).
      - **`wrap`** reminders (missing/stale `position`, `running` Work without `outcome`) as a compact 1-line warning footer.
 

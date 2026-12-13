@@ -22,11 +22,12 @@ In coding, the repo and `git diff` hold the current state. In AI-assisted resear
 
 ## What you get
 
-- **Four record types, zero process noise.** `Question` (with auto-stale `position`), `Claim` (`supported · weakened · refuted` + `replaces` lineage), `Work` (pre-registered `expect` + dated `outcomes`), and `Decision` (`by` + `why`). Raw logs and flags stay in `ref` files.
+- **Four record types, zero process noise.** `Question` (with auto-stale `position` and low-cost `--hold` review confirmation), `Claim` (`supported · weakened · refuted` + `replaces` lineage), `Work` (immutable post-outcome `expect` + dated `outcomes` with stable `o1` IDs), and `Decision` (`by` + `why`). Raw logs and flags stay in `ref` files.
+- **Decision-oriented reading & search.** `rgraph brief [q]` surfaces current stances, unreviewed outcomes, `work#oN` citations, refuted dead-ends, next `expect` gates, and pending decisions; `rgraph find` searches and filters deterministically without ad-hoc JSONL scripts.
 - **Zero overhead on normal chats.** Research mode is opt-in per session (`research-start`). Ordinary coding chats see 0 bytes of hook output.
-- **Continuity across compactions and agents.** Hooks re-inject rules and active focus after compaction (`≤ 9 KB`), alert active sessions when peers or `git pull` change linked branches, and nudge long silent sessions (`5 → 10 → 20` turns). In multi-agent hosts like T3 Code, switching `Claude ↔ Codex ↔ Antigravity` stays one continuous session.
+- **Continuity across compactions and agents.** Hooks re-inject rules and active focus after compaction (`≤ 9 KB`), refresh CLI syntax on long Antigravity sessions, alert active sessions when peers or `git pull` change linked branches, and nudge long silent sessions (`5 → 10 → 20` turns). In multi-agent hosts like T3 Code, switching `Claude ↔ Codex ↔ Antigravity` stays one continuous session.
 - **5-second visual check-ins.** Run `research-where` for a single-screen session compass (milestones, active focus, grounded KPIs, next gate), or `research-explain` for a 4-act plain-language method & bottleneck storyboard.
-- **No server, no database, no runtime deps.** Prebuilt static Rust binaries for Apple silicon macOS (`darwin-arm64`) and Linux (`linux-x86_64` musl). Works in read-only `$HOME` sandboxes.
+- **No server, no database, no runtime deps.** Prebuilt static Rust binaries for Apple silicon macOS (`darwin-arm64`) and Linux (`linux-x86_64` musl), with atomic batch writes (`rgraph apply`) and an opt-in stdio MCP server (`rgraph mcp`) built into the same binary. Works in read-only `$HOME` sandboxes.
 
 <details>
 <summary><strong>Preview: <code>/research-where</code> and <code>/research-explain</code> outputs</strong> (synthetic 8B → 70B router example)</summary>
@@ -73,14 +74,14 @@ codex plugin add research@rgraph
 ## Design choices
 
 - **Graph over flat memory.** Flat `MEMORY.md` files mix debug traces with conclusions until nobody trusts them. Restricting `graph.jsonl` to four typed records keeps diffs small and lets tools detect stale positions, refuted claims, and open gates mechanically.
-- **CLI-only writes with safe edits.** Letting agents edit JSONL directly invites silent corruption and lost lines. `rgraph` validates every mutation under a file lock, refuses writes on broken files, and supports in-place `outcome --amend --expect-hash` while archiving replaced text into `detail`.
-- **Hard byte budgets everywhere.** Compaction/takeover hooks and `where --json --compact` both cap at `9 KB`, so large multi-month research graphs never blow up context windows or shell outputs.
+- **CLI-only writes with transactional safety.** Letting agents edit JSONL directly invites silent corruption and lost lines. `rgraph` validates every mutation under a file lock, refuses writes on broken or cyclic files, supports atomic multi-op batches (`rgraph apply` with `request_id` two-phase WAL idempotency) and lock-verified draft swaps (`rgraph switch`), and preserves superseded text in `detail` on `outcome --amend --expect-hash`.
+- **Hard byte budgets everywhere.** Compaction/takeover hooks, `rgraph on`/`brief`/`find`, and `where --json --compact` all cap at `≤ 9 KB`, so large multi-month research graphs never blow up context windows or shell outputs.
 
 ## Docs
 
-- **[Architecture & Lifecycle Mechanics](docs/architecture.md)** — storage layout, `flock` + atomic write path, 3-hook state machine, peer/external drift detection, write-gap pulse, focus rollup filtering, and byte budgets.
-- **[Graph Model & Epistemic Principles](docs/graph-model.md)** — why a 4-record belief graph beats flat memory or experiment logs, `research-graph/v3` invariants, two-tier `check`, writing discipline, and grounded visual skills.
-- **[Cross-Agent & Sandbox Architecture](docs/multi-agent.md)** — Claude Code / Codex / Antigravity abstraction, shared thread keys & seamless handoff, Antigravity `PreInvocation` autonomous wakeup & 8h refresh, read-only `$HOME` fallback, and sandbox-safe `setup --apply`.
+- **[Architecture & Lifecycle Mechanics](docs/architecture.md)** — storage layout, `flock` + atomic write path, `rgraph apply` two-phase WAL & `switch`, 3-hook state machine, peer/external drift detection, write-gap pulse, focus rollup filtering, byte budgets, and optional `rgraph mcp`.
+- **[Graph Model & Epistemic Principles](docs/graph-model.md)** — why a 4-record belief graph beats flat memory or experiment logs, `research-graph/v3` invariants & additive provenance (`o1`, `ts`, `position --hold`), two-tier `check`, writing discipline, decision-oriented `brief`/`find`, and grounded visual skills.
+- **[Cross-Agent & Sandbox Architecture](docs/multi-agent.md)** — Claude Code / Codex / Antigravity abstraction, shared thread keys & seamless handoff, Antigravity `PreInvocation` autonomous wakeup & 2h/8h refreshes, read-only `$HOME` multi-graph fallback, sandbox-safe `setup --apply`, and opt-in `rgraph mcp`.
 
 ## Reference
 
@@ -91,14 +92,16 @@ codex plugin add research@rgraph
 |---|---|
 | `rgraph init <root-id> --title "…" --text "…" --project <name>` | Initialize `research/graph.jsonl` |
 | `rgraph on [q]` / `rgraph off` / `rgraph rules` | Toggle research mode or print rules read-only |
-| `rgraph outline` / `scope <q>` / `show <id>…` / `brief [q]` | Tree map, branch scope, record details (`#N [hash]`), and read-only digest |
-| `rgraph where [--json [--compact]]` | Session compass JSON (hard `9 KB` compact / `20 KB` full) |
-| `rgraph add <question\|claim\|work\|decision> <id> …` | Add a validated record |
-| `rgraph outcome <work> "…" [--amend N --expect-hash H]` | Append or safely amend a dated outcome |
-| `rgraph position <question> "…"` | Update current stance on a question |
-| `rgraph set <id> [--status S] [--append-detail "…"]` | Update fields or append notes non-destructively |
-| `rgraph check [--all] [--ids a,b]` | Validate schema (exit 1) and grouped advisories |
-| `rgraph survey` / `splice` / `setup [--apply]` / `--version` | Import helpers, agent setup, CLI version |
+| `rgraph outline` / `scope <q>` / `show <id>…` / `brief [q]` | Tree map, branch scope, record details (`#N [hash]`), and decision-oriented briefing |
+| `rgraph find [query] [--kind K] [--status S] [--under Q] [--ref P]` | Deterministic search & filter across `graph.jsonl` (text or `--json`) |
+| `rgraph where [--json [--compact]]` | Session compass JSON (hard `9 KB` compact / `20 KB` full; includes `frontier` when sessionless) |
+| `rgraph add <question\|claim\|work\|decision> <id> …` | Add a validated record (`--supported-by w[#oN]` for Claim evidence) |
+| `rgraph outcome <work> "…" [--amend N\|oN --expect-hash H]` | Append (with stable outcome ID) or safely amend a dated outcome |
+| `rgraph position <question> "…"` / `--hold` | Update stance or confirm existing stance covers new outcomes without duplicating history |
+| `rgraph set <id> [--status S] [--append-detail "…"]` | Update fields or append notes non-destructively (blocks post-outcome `expect` mutation) |
+| `rgraph apply [--schema] [--dry-run] [file]` | Atomic multi-op batch transaction (single lock, `request_id` idempotency, `expect_hash` guard) |
+| `rgraph check [--all] [--ids a,b]` | Validate schema (cycles, malformed fields, exit 1) and grouped advisories |
+| `rgraph survey` / `splice` / `switch` / `setup [--apply]` / `mcp` | Import helpers (lock-verified draft switch), agent setup, optional stdio MCP server |
 
 </details>
 

@@ -507,6 +507,37 @@ class WhereTest(ProjectCase):
         self.assertEqual(d_parked["focus"][0]["question"], "mid-parked")
         self.assertIn("leaked-w", [m["id"] for m in d_parked["milestones"]])
 
+    def test_was_alias_in_focus_newest_pending_omitted_and_sessionless_frontier(self):
+        # 1. Sessionless `where --json` keeps `focus: []` and surfaces active open frontier in `frontier`
+        d_off = json.loads(self.rgraph("where", "--json", "--compact").stdout)
+        self.assertIsNone(d_off["session"])
+        self.assertEqual(d_off["focus"], [])
+        self.assertTrue(d_off.get("frontier"), d_off)
+        self.assertEqual(d_off["frontier"][0]["question"], "data-q")
+        txt_off = self.rgraph("where").stdout
+        self.assertIn("활성 최전선(프로젝트 기준):", txt_off)
+
+        # 2. `was` alias sub-records remain visible in focused `where` milestones & key_claims
+        self.rgraph("set", "data-q", "--was", "legacy-data-q")
+        self.rgraph("add", "work", "w-alias", "--title", "별칭 실험", "--text", "별칭 아래 작업.",
+                    "--under", "legacy-data-q", "--status", "running", "--at", "2026-12-10")
+        self.rgraph("add", "claim", "c-alias", "--title", "별칭 주장", "--text", "별칭 아래 주장.",
+                    "--under", "legacy-data-q", "--status", "supported", "--at", "2026-12-10")
+        self.turn_on(A, "data-q")
+        d_on = json.loads(self.rgraph("where", "--json", "--compact", session=A).stdout)
+        self.assertIn("w-alias", [m["id"] for m in d_on["milestones"]])
+        self.assertIn("c-alias", [c["id"] for c in d_on["key_claims"]])
+
+        # 3. Nine pending Decisions in oldest-first order -> compact keeps newest #9 and sets `project_pending_omitted`
+        for i in range(1, 10):
+            self.rgraph("add", "decision", f"pend-{i:02d}", "--title", f"대기 {i}",
+                        "--text", f"대기 결정 #{i}.", "--under", "root-q", "--status", "pending",
+                        "--by", "user", "--at", f"2026-12-{i:02d}")
+        d_pend = json.loads(self.rgraph("where", "--json", "--compact").stdout)
+        pend_ids = [d["id"] for d in d_pend["project_pending"]]
+        self.assertIn("pend-09", pend_ids)
+        self.assertGreaterEqual(d_pend.get("project_pending_omitted", 0), 2)
+
     def graph_path(self):
         from pathlib import Path
         return Path(self.graph)

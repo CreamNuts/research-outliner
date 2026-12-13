@@ -4,6 +4,48 @@ All notable changes to the `research` plugin and `rgraph` CLI are documented in 
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.0.6] - 2026-12-14
+
+Comprehensive release combining storage/integrity hardening, decision-oriented reading (`brief` + `find` + sessionless `where` `frontier`), atomic batch transactions (`rgraph apply` + optional `rgraph mcp`), and backward-compatible provenance fields on `research-graph/v3`.
+
+### Added
+
+- **Deterministic graph search (`rgraph find`)**: Pure read-only search and filtering across `graph.jsonl` by multi-token query, `--kind`, `--status`, `--under` (subtree + `was` alias resolution), `--ref` (paths and `shows`), `--since`/`--until`, `--limit`, and `--json`, removing the need for agents or reviewers to parse raw JSONL with ad-hoc scripts.
+- **Atomic transactional batch writes (`rgraph apply`)**: Single-lock declarative JSON batch engine (`add`, `outcome`, `outcome_amend`, `set`, `position`) with `--schema`, pure read-only `--dry-run` (zero `.graph/` writes), strict 12-hex `expect_hash` conflict checking, two-phase WAL `request_id` idempotency (`.graph/applied.jsonl` with per-graph scoping, payload-hash verification, `RLIMIT_FSIZE` pre-flight budget checks, `SIGXFSZ` handling, and `UF_APPEND` append-only compatibility), cross-record validation, and all-or-nothing rollback (zero bytes written on error).
+- **Optional built-in stdio MCP server (`rgraph mcp`)**: Zero-dependency JSON-RPC 2.0 stdio subcommand inside the existing static binary exposing three schema-pinned tools (`rgraph_brief`, `rgraph_find`, `rgraph_apply`) backed directly by the shared Rust engine with strict JSON-RPC 2.0 request/ID/parameter validation and per-request absolute graph path and session isolation (opt-in; zero idle prompt overhead on non-research chats).
+- **Lock-protected draft promotion (`rgraph switch`)**: Replaces racy shell `mv` in `research-import` with an atomic `.graph/lock`-serialized switch (canonicalizing cross-directory and dangling `.graph` symlinks to avoid `EEXIST` or self-deadlock), rejecting hard-link/same-file collisions on `draft` or `--backup`, validating the draft (`ensure_clean` + zero hard violations + non-empty records), enforcing `--expect-hash <12-hex|none>` against concurrent modifications, writing optional `--backup` atomically, and pairing with the 12-hex SHA-1 fingerprint (`지문`) now printed by `rgraph survey`.
+- **Backward-compatible provenance fields (additive on `research-graph/v3`)**:
+  - **Stable outcome IDs (`id`, e.g. `o1`, `o2`)**: Automatically assigned on new outcomes, addressable in `--amend`, `--supported-by w#oN` / `--weakened-by w#oN`, and cited in `brief`/`find`/`show`.
+  - **Low-cost position confirmation (`rgraph position <q> --hold [--covers w#oN]`)**: Records `reviewed_at`, `reviewed_ts`, and hash-stamped outcome refs (`covers`) in place on the latest `position`, clearing staleness for covered outcomes without duplicating position prose while keeping uncovered or amended outcomes pending.
+  - **Intra-day timestamps (`ts`)**: Recorded alongside `YYYY-MM-DD` dates on new records, positions, and outcomes for accurate intra-day ordering and unreviewed outcome tracking.
+  - **Post-outcome `expect` immutability**: `rgraph set --expect` and `apply` now refuse overwriting a `Work`'s pre-registered `expect` once outcomes exist.
+- **Sessionless `where` project frontier (`frontier`)**: `rgraph where --json` and `rgraph where` now surface active open leaf frontier branches in a separate `frontier` field when `session` is `null`, preserving `focus: []` for conversation ownership semantics.
+- **Antigravity lightweight syntax refresh**: Splits Antigravity's periodic hook refresh into a compact ~450 B CLI quick-reference refresh (~2h or 15 turns) and the existing 8h full rules+map refresh to reduce long-session CLI amnesia without 9 KB map spam.
+
+### Changed
+
+- **Decision-oriented `rgraph brief [question]`**: Targeted `brief <q>` now renders a decision briefing separating recorded `Claim` status from `(supports / weakens)` counts and exact `work#outcome` citations, surfacing unreviewed direct outcomes, same-day ordering ambiguity notices, refuted approaches, next `expect` criteria, and pending decisions—and halts with a clear `rgraph check` directive if the graph contains corrupt lines, duplicate IDs, or Question cycles.
+- **Actionable CLI amnesia hints & parent-review nudge**: Unrecognized subcommands (`edit`, `update`, `link`, `list`, `search`, `query`, `log`, `status`, `batch`) and common mistyped flags (`outcome --status`/`--text`, `add --id`/`--parent`/`--summary`/`--log`, `position --text`) now print exact replacement commands; `outcome --done` (and `set --status done`) emits a non-coercive 1-line prompt pointing to `position --hold` or `position "…"`; `--at` help explicitly documents the local-today default.
+- **Skill reading & scope output safety**: Updated `plugin/rules/AGENTS.md` to read `SKILL.md` with the file-reading tool instead of shell `cat` (preventing ~9.8 KB truncation of long skills), tightened default `SCOPE_BUDGET` to `8,800 B`, and updated `rules.md`/`rules_compact.md` with `find`, `apply`, `position --hold`, and `&&` command chaining.
+
+### Fixed
+
+- **Unicode line separators (`U+2028`, `U+2029`, `U+0085`) splitting JSONL records**: JSONL parsing now splits only on physical LF/CRLF (`split_jsonl_lines`) and serialization escapes these separators cleanly, preventing valid text from breaking `check` and `ensure_clean`.
+- **Silent drop of malformed nested fields**: Invalid JSON types inside `positions`, `outcomes`, `bears`, `shows`, `replaces`, `uses`, `was`, `ref`, or `on` are now recorded in `bad_lines`, failing `check` and blocking `ensure_clean` mutations instead of disappearing on save.
+- **Concurrent `init` TOCTOU overwrite race**: `rgraph init` now re-checks target file existence after acquiring `.graph/lock`.
+- **`splice --expect-hash ""` and prefix bypass**: Explicit empty strings and non-12-hex fingerprints are now rejected before modifying the draft.
+- **Read-only `$HOME` multi-graph selection**: `sessions::find` now collects all candidate graphs under workspace roots, ignores `off` and mode-off write-only logs, ranks active `on` over `ended` by latest `on`/`joined` timestamp, and refuses ambiguous ties across distinct graphs.
+- **Cross-branch evidence linking hijacking `primary_focus`**: Multi-ID writes (`add claim --supported-by <work>`, `set claim --supported-by <work>`, `apply`) now record the primary target so `session_focus` never jumps to an evidence Work's branch while peer change notifications still fire for every modified ID.
+- **Empty evidence flags silently ignored**: `--supported-by ""`, `--weakened-by ",,"`, `--supports ""`, and `--weakens ""` now fail before writing instead of distorting Claim status inference.
+- **`on` / `brief` 9,000 B stdout cap breaches**: Accounted for trailing newline (`ON_BUDGET - 1`), truncated long query echoes in notes, bounded `on --no-rules`, fixed `fit()` Pass 4 suffix overflow, and applied a unified final byte-budget joiner.
+- **Multi-hop `Question` `under` cycles passing `check`**: `check` and write validation now detect cyclic `under` chains (across `was` aliases) and `outline` flags unrooted cyclic questions.
+- **`was` alias omission in focused `where`**: `where_cmd` now resolves record homes via `g.home()` instead of raw `under` strings.
+- **Direct-outcome stale warnings wrongly folded onto a child's newer date**: Separated `StaleReason::Direct` from `StaleReason::Ancestor` so direct stale warnings retain their own date and never fold onto descendant warnings.
+- **Omitted refs/refuted claims in `brief` pointing to wrong branch**: Follow-up commands now target the actual owning branch when single-branch or `rgraph find` when multi-branch.
+- **Hook change-alert omitted-count loss**: `hooks::changes` now computes omitted counts from the original total while reserving footer bytes under `CHANGES_BUDGET`.
+- **`where --json --compact` silently dropping newest `pending` Decision**: Sorted `pending_decisions` and `project_pending` newest-first and added `project_pending_omitted` telemetry.
+- **`rgraph off --graph <path>` turning off a sibling graph**: Explicit `--graph` now requires the file to exist and match the session log's latest `on.graph` canonical path.
+
 ## [0.0.5] - 2026-12-11
 
 Focused on CLI boundary safety, Claim evidence-to-status consistency, bounded `rgraph show` history output, and single-source help/rules rendering.

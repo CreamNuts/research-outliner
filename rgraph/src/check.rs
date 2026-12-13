@@ -26,6 +26,41 @@ impl fmt::Display for Violation {
     }
 }
 
+/// Returns hard violations for any `Question` `under` cycles (resolving `was` aliases).
+pub fn question_cycles(g: &Graph) -> Vec<Violation> {
+    let mut out = Vec::new();
+    for r in g.records.values().filter(|r| r.kind == "Question") {
+        let Some(parent) = r.under.as_deref().and_then(|u| g.get(u)).filter(|p| p.kind == "Question") else {
+            continue;
+        };
+        if parent.id == r.id {
+            out.push(Violation { line: r.line, id: Some(r.id.clone()), message: "자기 자신을 under로 가리킬 수 없음".to_string() });
+            continue;
+        }
+        let mut seen = HashSet::from([r.id.as_str()]);
+        let mut chain = vec![r.id.as_str()];
+        let mut cur = Some(parent);
+        while let Some(node) = cur {
+            if node.id == r.id {
+                chain.push(r.id.as_str());
+                out.push(Violation {
+                    line: r.line,
+                    id: Some(r.id.clone()),
+                    message: format!("under 경로에 순환이 있음 ({})", chain.join(" -> ")),
+                });
+                break;
+            }
+            if !seen.insert(node.id.as_str()) {
+                break;
+            }
+            chain.push(node.id.as_str());
+            cur = node.under.as_deref().and_then(|nu| g.get(nu)).filter(|p| p.kind == "Question");
+        }
+    }
+    out.sort();
+    out
+}
+
 /// Hard violations (exit 1). Also used by write commands before committing to disk.
 pub fn check(g: &Graph, ids: Option<&[String]>) -> Vec<Violation> {
     let wanted: Option<HashSet<&str>> = ids.map(|ids| ids.iter().map(|i| g.resolve(i).unwrap_or(i)).collect());
@@ -81,7 +116,25 @@ fn record(g: &Graph, r: &Record) -> Vec<Violation> {
             None => out.push(v(format!("under의 `{u}`가 그래프에 없음"))),
             Some(parent) if parent.kind != "Question" => out.push(v(format!("under `{u}`는 Question이 아님 ({})", parent.kind))),
             Some(parent) if parent.id == r.id => out.push(v("자기 자신을 under로 가리킬 수 없음".to_string())),
-            Some(_) => {}
+            Some(parent) => {
+                if r.kind == "Question" {
+                    let mut seen = HashSet::from([r.id.as_str()]);
+                    let mut chain = vec![r.id.as_str()];
+                    let mut cur = Some(parent);
+                    while let Some(node) = cur {
+                        if node.id == r.id {
+                            chain.push(r.id.as_str());
+                            out.push(v(format!("under 경로에 순환이 있음 ({})", chain.join(" -> "))));
+                            break;
+                        }
+                        if !seen.insert(node.id.as_str()) {
+                            break;
+                        }
+                        chain.push(node.id.as_str());
+                        cur = node.under.as_deref().and_then(|nu| g.get(nu)).filter(|p| p.kind == "Question");
+                    }
+                }
+            }
         },
         None if r.kind != "Question" => out.push(v("under 없음 (속한 Question id)".to_string())),
         None => {}
@@ -115,11 +168,26 @@ fn record(g: &Graph, r: &Record) -> Vec<Violation> {
         if !graph::valid_date(&p.at) {
             out.push(v(format!("position의 at `{}`이 YYYY-MM-DD가 아님", p.at)));
         }
+        if let Some(ra) = p.reviewed_at.as_deref() {
+            if !graph::valid_date(ra) {
+                out.push(v(format!("position의 reviewed_at `{ra}`이 YYYY-MM-DD가 아님")));
+            }
+        }
         if p.text.is_empty() {
             out.push(v("position에 text 없음".to_string()));
         }
     }
+    let mut seen_outcome_ids: HashSet<&str> = HashSet::new();
     for o in &r.outcomes {
+        if let Some(oid) = o.id.as_deref() {
+            if !graph::valid_outcome_id(oid) {
+                out.push(v(format!(
+                    "outcome의 id `{oid}`는 소문자 kebab-case여야 하며 숫자 전용이거나 `latest`일 수 없음"
+                )));
+            } else if !seen_outcome_ids.insert(oid) {
+                out.push(v(format!("outcome의 id `{oid}`가 중복됨")));
+            }
+        }
         if !graph::valid_date(&o.at) {
             out.push(v(format!("outcome의 at `{}`이 YYYY-MM-DD가 아님", o.at)));
         }
@@ -198,8 +266,9 @@ fn warnings_opts(g: &Graph, ids: Option<&[String]>, check_title: bool, check_tex
                 .any(|q| g.under(q).iter().any(|u| u.kind == "Work"));
             if r.positions.is_empty() && has_work {
                 out.push(w("하위 작업이 있는 open 질문인데 position 없음".to_string()));
-            } else if let Some(newer) = g.effective_stale_date(r) {
-                let cur = r.position().map_or("", |p| p.at.as_str());
+            } else if let Some(reason) = g.effective_stale(r) {
+                let newer = reason.date();
+                let cur = r.position().map_or("", |p| if reason.is_direct() { p.at.as_str() } else { p.effective_at() });
                 out.push(w(format!("하위 최신 결과({newer})가 현재 입장({cur})보다 새로워 position 갱신 필요")));
             }
         }
@@ -295,6 +364,10 @@ pub fn render_warnings(g: &Graph, warns: &[Violation], all: bool) -> Vec<String>
     let mut folded_ancestors: HashSet<&str> = HashSet::new();
     let mut attached_to_deepest: std::collections::HashMap<&str, Vec<&str>> = std::collections::HashMap::new();
     for (&qid, &(date, _)) in &stale_by_id {
+        // Never fold a Question whose own direct Work outcome is stale onto a child's warning.
+        if g.get(qid).and_then(|q| g.effective_stale(q)).is_some_and(|r| r.is_direct()) {
+            continue;
+        }
         let desc = g.descendants(qid);
         // Find the deepest descendant that ALSO has a stale warning for the exact same outcome date.
         let mut deepest: Option<(&str, usize)> = None;

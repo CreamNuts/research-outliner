@@ -76,6 +76,8 @@ class AntigravityRulesTest(unittest.TestCase):
         self.assertIn("`research-start`, `research-where`, `research-explain` or `research-import`", self.text)
         self.assertIn("standalone token", self.text)
         self.assertIn("start or end", self.text)
+        self.assertIn("file-reading tool", self.text)
+        self.assertNotIn("with your shell", self.text)
         for t in triggers:
             self.assertTrue((ROOT / "skills" / t.removeprefix("$").removeprefix("research:") / "SKILL.md").is_file(), t)
 

@@ -3,7 +3,7 @@
 
 use crate::base;
 use crate::check;
-use crate::graph::{parse, SCHEMA};
+use crate::graph::{self, parse, SCHEMA};
 use indexmap::IndexMap;
 use std::fs;
 use std::path::{Path, PathBuf};
@@ -86,7 +86,8 @@ fn describe_graph(p: &Path) -> (String, String) {
         format!("알 수 없는 schema ({})", g.schema)
     };
     let latest_text = if latest.is_empty() { "없음" } else { &latest };
-    (format!("{what} · 가장 늦은 날짜 {latest_text} · {}줄", base::splitlines(&text).len()), latest)
+    let fp = graph::file_fingerprint(&p.to_string_lossy()).map_or(String::new(), |h| format!(" · 지문 {h}"));
+    (format!("{what} · 가장 늦은 날짜 {latest_text} · {}줄{fp}", base::split_jsonl_lines(&text).len()), latest)
 }
 
 fn shown(p: &Path, root: &Path) -> String {

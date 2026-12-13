@@ -94,7 +94,7 @@ Pick the path from the survey and tell the user in one line which one and why:
 1. Inspect `rgraph check` (use `rgraph check --all` to expand grouped warnings) and `rgraph outline`.
    Check `rgraph where --json --compact` (`other_sessions`) to see whether another research session is active on this graph.
    - **If another session is active (live graph — recommended default):** skip `graph.draft.jsonl`; after confirming the plan with the user, apply targeted atomic CLI edits directly to `graph.jsonl` (`rgraph add`, `rgraph outcome` / `rgraph outcome --amend <번호> --expect-hash <hash>`, `rgraph set` / `--append-detail`, `rgraph position`), then verify with `rgraph check`.
-   - **If no other session is active and you are doing a large multi-branch rewrite:** copy `graph.jsonl` to `graph.draft.jsonl`, record `shasum -a 1 graph.jsonl`, work in `<draft>`, and verify the checksum is unchanged before Switch.
+   - **If no other session is active and you are doing a large multi-branch rewrite:** note the 12-hex fingerprint (`지문`) printed by `rgraph survey`, copy `graph.jsonl` to `graph.draft.jsonl`, work in `<draft>`, and promote it atomically inside `.graph/lock` via `rgraph switch --graph <target> <draft> --expect-hash <12-hex>`.
 2. **B-1. Ordinary catch-up (0 violations, 0 warnings):**
    - Read only sources newer than the graph's latest date from `survey`.
    - Add new records, outcomes, and positions using `rgraph add|outcome|position|set` (targeting `graph.jsonl` on a live graph, or `--graph <draft>` when working offline) following `rewrite.md`. Do not rewrite clean existing records.
@@ -118,9 +118,13 @@ Pick the path from the survey and tell the user in one line which one and why:
 
    Offer the draft to inspect (`rgraph --graph <draft> outline`).
 2. On yes:
-   - Move `<graph dir>/graph.draft.jsonl` to `<graph dir>/graph.jsonl` (if an older `graph.jsonl` existed and is
-     untracked or has uncommitted changes, back it up as `graph.prev.jsonl` first; if git-tracked and clean,
-     overwrite directly).
+   - Promote `<draft>` atomically inside `.graph/lock` (never use a bare `mv`, which races concurrent writes):
+     ```sh
+     # Path A (no existing graph.jsonl):
+     rgraph switch --graph <graph dir>/graph.jsonl <graph dir>/graph.draft.jsonl --expect-hash none
+     # Path B (replacing an existing graph.jsonl; add --backup <graph dir>/graph.prev.jsonl if untracked or dirty):
+     rgraph switch --graph <graph dir>/graph.jsonl <graph dir>/graph.draft.jsonl --expect-hash <12-hex-from-survey>
+     ```
    - Delete `<graph dir>/.graph/import/` (and any leftover draft).
    - Do not commit unless the user asks.
 3. Point to the start skill (`/research:research-start`; `$research:research-start` in Codex, `/research-start` in

@@ -11,6 +11,7 @@
     └── .graph/                         # Auto-gitignored (*), never committed
         ├── .gitignore                  # Created automatically on first write ("*\n")
         ├── lock                        # Exclusive flock serializing graph.jsonl mutations
+        ├── applied.jsonl               # Two-phase WAL idempotency log for `rgraph apply`
         ├── sessions/
         │   └── <encoded-key>.jsonl     # Append-only event log, one file per conversation
         ├── natives/
@@ -24,12 +25,12 @@
 
 Two architectural invariants govern this layout:
 
-1. **Everything required for correctness lives inside the project.** Pointer files under `~/.research-graph/` only make hook lookup O(1). If `$HOME` is read-only or isolated by a sandbox, pointer writes fail silently and `rgraph` falls back to discovering `graph.jsonl` and `.graph/sessions/` under the working directory (`sessions::beside_graphs`).
-2. **Sessions never contend on session logs.** Every conversation appends only to its own `.graph/sessions/<key>.jsonl`. Only mutations to `graph.jsonl` itself acquire `.graph/lock`.
+1. **Everything required for correctness lives inside the project.** Pointer files under `~/.research-graph/` only make hook lookup O(1). If `$HOME` is read-only or isolated by a sandbox, pointer writes fail silently and `rgraph` falls back to discovering `graph.jsonl` and `.graph/sessions/` under the working directory (`sessions::beside_graphs_all`), ranking active `on` over `ended` sessions and refusing ambiguous ties across distinct graphs.
+2. **Sessions never contend on session logs.** Every conversation appends only to its own `.graph/sessions/<key>.jsonl`. Only mutations to `graph.jsonl` itself acquire `.graph/lock` (resolving even dangling `.graph` symlinks before locking so shared lock folders never hit `EEXIST` or self-deadlock).
 
 ## 2. Atomic Write Path & Integrity Guarantees
 
-Agents are instructed never to edit `graph.jsonl` directly. Every mutation (`init`, `add`, `outcome`, `position`, `set`, `splice`) flows through a guarded read-modify-write pipeline:
+Agents are instructed never to edit `graph.jsonl` directly. Every mutation (`init`, `add`, `outcome`, `position`, `set`, `apply`, `splice`, `switch`) flows through a guarded read-modify-write pipeline:
 
 ```mermaid
 flowchart LR
@@ -44,11 +45,13 @@ flowchart LR
     Atomic --> Log["Append write event + file hash (non-fatal)"]
 ```
 
-- **Fail-closed on pre-existing corruption (`ensure_clean`).** If `graph.jsonl` already contains an unparseable JSONL line or a duplicate record ID (for example from a botched git merge or manual edit), `rgraph` refuses to rewrite the file instead of silently dropping broken rows during serialization.
-- **Atomic replacement.** Serialized UTF-8 JSONL is written to a PID-scoped sibling temp file and swapped into place via `rename()`, so concurrent readers never observe a half-written file.
-- **Non-fatal session logging.** After `graph.jsonl` is durably saved, `rgraph` appends a `write` event (carrying the modified record IDs and the new 12-hex SHA-1 file fingerprint) to `.graph/sessions/<key>.jsonl`. If that log append fails, `rgraph` prints a warning to stderr and still exits `0` — preventing agents from retrying an already-committed mutation and creating duplicate outcomes.
-- **Write logging even when research mode is off.** If a caller with a known session/thread ID runs a CLI write command (or `splice`) without enabling research mode, `sessions::log_write_any` still records the `write` event so *other* active sessions watching that graph receive change notifications while the writer's own hooks remain silent.
-- **Optimistic amendment (`outcome --amend`).** Amending an existing outcome requires its 1-based `#N` index and accepts `--expect-hash <8-hex>` (derived from `sha1(at + "|" + text)`). When the text changes, the superseded text is preserved automatically in `detail` (deduplicated line-by-line, just like `set --append-detail`), so edits never erase audit history.
+- **Fail-closed on pre-existing corruption (`ensure_clean`).** JSONL parsing splits strictly on physical LF/CRLF (preserving legal Unicode separators like `U+2028`/`U+2029`/`U+0085` inside strings) and records malformed nested fields (`positions`, `outcomes`, `bears`, `shows`, `replaces`, etc.) in `bad_lines`. If `graph.jsonl` contains any broken row or duplicate record ID, `rgraph` refuses to rewrite the file instead of silently dropping data.
+- **Atomic replacement & `SIGXFSZ` safety.** Serialized UTF-8 JSONL is staged to a PID-scoped sibling temp file and swapped into place via `rename()`, so concurrent readers never observe a half-written file. `rgraph` ignores `SIGXFSZ` on Unix so `RLIMIT_FSIZE` limits surface cleanly as `EFBIG` and always run temp-file cleanup.
+- **Transactional batch writes (`rgraph apply`).** Applies multi-op JSON batches (`add`, `outcome`, `outcome_amend`, `set`, `position`) under a single `.graph/lock` with strict 12-hex `expect_hash` conflict checking, all-or-nothing rollback (0 bytes written on any validation error), and a pure read-only `--dry-run` that creates no `.graph/` files. When `request_id` is supplied, `.graph/applied.jsonl` uses a two-phase WAL (`pending` with `before_hash`/`hash` → `rename()` → `committed`, with `RLIMIT_FSIZE` pre-flight budget checks and compensating `aborted` rollback on `UF_APPEND` logs) to guarantee idempotency scoped per canonical graph path.
+- **Lock-protected draft promotion (`rgraph switch`).** Replaces racy shell `mv` in `research-import` by acquiring both target and draft locks in deterministic canonical order, rejecting same-file/hard-link collisions on `--backup` or `draft`, validating `--expect-hash <12-hex|none>` and zero hard violations, writing any `--backup` atomically, and swapping `graph.jsonl` in place.
+- **Non-fatal session logging & primary focus preservation.** After `graph.jsonl` is durably saved, `rgraph` appends a `write` event (carrying modified record IDs, optional `primary` target for multi-ID writes so cross-branch evidence linking never hijacks `focus[0]`, and the new 12-hex SHA-1 fingerprint) to `.graph/sessions/<key>.jsonl`. If that log append fails, `rgraph` prints a warning to stderr and still exits `0`.
+- **Write logging even when research mode is off.** If a caller with a known session/thread ID runs a CLI write command (or `splice`/`switch`) without enabling research mode, `sessions::log_write_any` still records the `write` event so *other* active sessions watching that graph receive change notifications while the writer's own hooks remain silent.
+- **Optimistic amendment (`outcome --amend`).** Amending an existing outcome addresses it by 1-based `#N` index or stable outcome ID (`o1`, `o2`, …) and accepts `--expect-hash <8-hex>` (derived from `sha1(at + "|" + text)`). When the text changes, the superseded text is preserved automatically in `detail` (deduplicated line-by-line, just like `set --append-detail`), and any `position.covers` hash referencing that outcome automatically re-flags it for review.
 
 ## 3. Lifecycle Hooks & Zero-Overhead Opt-In
 
@@ -69,9 +72,9 @@ Each `.graph/sessions/<key>.jsonl` is an append-only stream of timestamped event
 | `off` | `rgraph off` | Disables research mode until explicitly re-enabled |
 | `ended` | `session-end` hook | Marks the current native session ended (reopened automatically on `resume` or agent switch) |
 | `read` | `rgraph scope` / `show` / `on <q>` | Tracks read-only browsed record IDs (kept separate from active focus) |
-| `write` | Any `rgraph` mutation | Records written IDs and post-write 12-hex SHA-1 `graph.jsonl` fingerprint |
+| `write` | Any `rgraph` mutation | Records written IDs, optional `primary` target (for multi-ID writes), and post-write 12-hex SHA-1 `graph.jsonl` fingerprint |
 | `seen` | `prompt` hook | Marks the timestamp & graph fingerprint last shown to this session (`input` hash deduplicates Antigravity tool loops) |
-| `nudge` | Write-gap pulse or 8h mode refresh | Tracks reminder backoff separately from `seen` so nudges never advance `since()` or mask peer changes |
+| `nudge` | Write-gap pulse, AGY 2h syntax refresh, or 8h full refresh | Tracks reminder backoff (`rules`, `syntax`) separately from `seen` so nudges never advance `since()` or mask peer changes |
 
 ### What each hook actually does when mode is ON
 
@@ -124,7 +127,7 @@ Long exploratory sessions can drift for dozens of turns without recording outcom
 
 - **Exponential backoff:** Fires after `5 → 10 → 20` turns (`PULSE_BASE_TURNS << nudges.min(2)`) or `6 → 12 → 24` hours (`PULSE_BASE_HOURS * 2^shift`) since the last write or nudge, and resets immediately on any `write`.
 - **Status-only payload:** Includes the primary focus label and counts of `running` works with no outcomes or `open` touched questions with missing/stale positions — a light reminder, never an aggressive forced write.
-- **Antigravity 8-hour compact-rules + focus refresh:** Because Antigravity has no `SessionStart(compact)` hook, `maybe_pulse` refreshes compact rules + outline + active focus scope (or open-branch brief if unfocused, strictly within `HOOK_BUDGET`) once `>= 8` hours have elapsed since the last `on`, `joined`, or rules-bearing `nudge`.
+- **Antigravity tiered refresh (2h syntax + 8h full rules):** Because Antigravity has no `SessionStart(compact)` hook, `maybe_pulse` injects a lightweight ~450 B CLI quick-reference (`nudge.syntax: true`) after `>= 2` hours or `>= 15` turns to curb CLI syntax amnesia, and refreshes full compact rules + outline + active focus scope (or open-branch brief, strictly within `HOOK_BUDGET`) once `>= 8` hours have elapsed since the last `on`, `joined`, or `rules`-bearing `nudge`.
 - **Antigravity autonomous wakeup handling:** During long autonomous experiment loops (background tasks or subagent completions), Antigravity invokes `PreInvocation` repeatedly with an unchanged `lastUserInput`. `hooks::prompt` deduplicates rapid intra-turn tool calls while re-enabling hook evaluation whenever `>= 20` minutes have elapsed since the last `seen`, or a fresh turn (`invocationNum == 1`) arrives `>= 1` minute after the previous `seen`.
 
 ## 4. Unified Session Focus (`where_cmd::session_focus`)
@@ -147,12 +150,19 @@ Long-running research projects accumulate hundreds of records. Every view render
 | Surface | Constant | Budget | Overflow Strategy |
 |---|---|---|---|
 | `rgraph outline` | `OUTLINE_BUDGET` | `4,096 B` | Two-pass shallow-before-deep BFS: Pass 1 inserts `open` questions level by level (pulling missing ancestors atomically, stopping deeper leaves once a depth overflows so siblings aren't crowded out); Pass 2 fills remaining bytes with non-open questions |
-| `rgraph on` open-branch brief | `ON_BRIEF_BUDGET` | `4,096 B` | Shown when starting without a target question (or on a non-exact query): Active Frontier spotlight (ranked by newest direct activity, then fresh `running` tie-break), active peer sessions (overlaps first), pending decisions, running/planned works, recent outcomes & decisions, key `ref` files, refuted claims, and frontier claims |
-| `rgraph on <q>` / `rgraph brief [q]` | `ON_SCOPE_BUDGET` | `6,144 B` | Same balanced branch renderer as `scope` (`on --no-rules <q>` switches persistent focus and prints only scope + peers without repeating rules/outline; `brief` is pure read-only with zero session side effects) |
-| `rgraph scope <q>` | `SCOPE_BUDGET` | `10,240 B` | Balanced section caps (`running` ≤ 6 sorted by latest activity, `claims` ≤ 8, `decisions` guaranteed `keep = 2`, `refuted` dead-ends ≤ 5, newest `ref` paths ≤ 5 with omitted counts, open-subtree `running`/`pending` rollup on parent questions) and 3-pass shrink in `fit()` so rows never split mid-sentence; `--full` removes all caps (including all distinct `ref` paths) |
-| Lifecycle hook injection | `HOOK_BUDGET` | `9,000 B` | Uses compact rules (`rules_compact.md`, single `CLI=` binding, ~1.8 KB expanded) so ~7 KB remains for real context; caps `changes` at `2,400 B` and enforces a strict final `<= 9,000 B` clamp; weights primary active focus `scope` and skips secondary scopes `< 1,200 B` to avoid truncated stubs |
-| `rgraph where --json --compact` | `WHERE_COMPACT_BUDGET` | `9,000 B` | Compact projection for visual skills (`focus` capped at 1 card, slimmed ancestor/root stubs, `ref` preserved, status-balanced milestones floor, newest/`in_session`-first active works, value-ordered trim ladder with provable byte cap and derived `*_omitted` counts) |
+| `rgraph on` / `rgraph brief [q]` | `ON_BUDGET` | `9,000 B` | Strict combined stdout ceiling (accounting for trailing newline). Focused `brief <q>` renders a decision briefing (current stance, unreviewed direct outcomes, Claim status vs. `(supports/weakens)` citations, refuted approaches, next `expect`, pending decisions) and halts with an integrity guard on corrupt/cyclic graphs; `on --no-rules <q>` switches persistent focus without repeating rules/outline; `brief` is pure read-only |
+| `rgraph find` | `FIND_BUDGET` | `9,000 B` | Deterministic multi-token search with `--kind`, `--status`, `--under` (subtree + `was` alias), `--ref`, `--since`/`--until`, `--limit`, and `--json` |
+| `rgraph scope <q>` | `SCOPE_BUDGET` | `8,800 B` | Balanced section caps (`running` ≤ 6 sorted by latest activity, `claims` ≤ 8, `decisions` guaranteed `keep = 2`, `refuted` dead-ends ≤ 5, newest `ref` paths ≤ 5 with omitted counts, open-subtree `running`/`pending` rollup on parent questions) and 4-pass shrink in `fit()` so rows never split mid-sentence; `--full` removes all caps |
+| Lifecycle hook injection | `HOOK_BUDGET` | `9,000 B` | Uses compact rules (`rules_compact.md`, single `CLI=` binding, ~1.8 KB expanded) so ~7 KB remains for real context; caps `changes` at `2,400 B` (preserving true total omitted counts) and enforces a strict final `<= 9,000 B` clamp; weights primary active focus `scope` and skips secondary scopes `< 1,200 B` to avoid truncated stubs |
+| `rgraph where --json --compact` | `WHERE_COMPACT_BUDGET` | `9,000 B` | Compact projection for visual skills (`focus` capped at 1 card, slimmed ancestor/root stubs, `ref` preserved, status-balanced milestones floor, newest/`in_session`-first active works, newest-first `pending` decisions with `project_pending_omitted`, sessionless `frontier`, value-ordered trim ladder with provable byte cap) |
 | `rgraph where --json` | `WHERE_JSON_BUDGET` | `20,000 B` | Full JSON compass (`focus` up to 2 cards) with the same value-ordered trim ladder and provable byte cap when oversized |
+
+## 6. Optional Built-In Stdio MCP Server (`rgraph mcp`)
+
+`rgraph mcp` embeds a zero-dependency JSON-RPC 2.0 stdio MCP server inside the same static binary. It is **opt-in** (never auto-registered in plugin manifests) so ordinary non-research conversations pay zero tool-schema prompt overhead.
+
+- **Three schema-pinned tools:** `rgraph_brief` (`mode: brief|scope|outline|show|where|check`), `rgraph_find`, and `rgraph_apply` — all backed directly by the shared Rust engine with zero subprocesses or duplicate validation rules.
+- **Strict isolation:** Every call must pass an explicit absolute `graph` path or unambiguous `project_dir` (mutually exclusive; never relies on server startup CWD or global pointers), optional explicit `session_key` for write attribution, and strict JSON-RPC 2.0 request/ID/parameter type validation.
 
 ---
 

@@ -41,14 +41,14 @@ pub enum New<'a> {
     /// the current session ended
     Ended,
     Read(&'a [String]),
-    Write { ids: &'a [String], hash: Option<&'a str> },
+    Write { ids: &'a [String], primary: Option<&'a str>, hash: Option<&'a str> },
     /// the last prompt the hooks handled ("changed since" starts here); `input` is a hash of the
     /// user's input where the agent asks before every model call (Antigravity); `hash` is the
     /// graph file fingerprint observed at this prompt.
     Seen { input: Option<&'a str>, hash: Option<&'a str> },
-    /// a write-gap reminder pulse (or periodic rules refresh when `rules == true`); separate from
-    /// `seen` so it never advances `since()` or masks external changes.
-    Nudge { rules: bool },
+    /// a write-gap reminder pulse (or periodic rules/syntax refresh); separate from `seen` so it
+    /// never advances `since()` or masks external changes.
+    Nudge { rules: bool, syntax: bool },
 }
 
 const KINDS: [&str; 8] = ["on", "joined", "off", "ended", "read", "write", "seen", "nudge"];
@@ -85,8 +85,13 @@ impl New<'_> {
             New::Read(ids) => {
                 m.insert("ids".into(), json!(ids));
             }
-            New::Write { ids, hash } => {
+            New::Write { ids, primary, hash } => {
                 m.insert("ids".into(), json!(ids));
+                if ids.len() > 1 {
+                    if let Some(p) = primary.filter(|s| !s.is_empty()) {
+                        m.insert("primary".into(), json!(p));
+                    }
+                }
                 if let Some(h) = hash {
                     m.insert("hash".into(), json!(h));
                 }
@@ -97,8 +102,11 @@ impl New<'_> {
                     m.insert("hash".into(), json!(h));
                 }
             }
-            New::Nudge { rules } => {
+            New::Nudge { rules, syntax } => {
                 m.insert("rules".into(), json!(rules));
+                if *syntax {
+                    m.insert("syntax".into(), json!(true));
+                }
             }
             New::Off | New::Ended => {}
         }
@@ -111,11 +119,14 @@ pub struct Event {
     pub t: String,
     pub e: String,
     pub ids: Vec<String>,
+    pub primary: Option<String>,
     pub question: Option<String>,
+    pub graph: Option<String>,
     pub native: Option<Native>,
     pub input: Option<String>,
     pub hash: Option<String>,
     pub rules: bool,
+    pub syntax: bool,
 }
 
 impl Event {
@@ -129,7 +140,20 @@ impl Event {
         });
         let native = text("agent").and_then(|a| Agent::parse(&a)).zip(text("native")).and_then(|(a, id)| Native::new(a, &id));
         let rules = o.get("rules").and_then(Value::as_bool).unwrap_or(false);
-        Some(Event { t: text("t").unwrap_or_default(), e: e.to_string(), ids, question: text("question"), native, input: text("input"), hash: text("hash"), rules })
+        let syntax = o.get("syntax").and_then(Value::as_bool).unwrap_or(false);
+        Some(Event {
+            t: text("t").unwrap_or_default(),
+            e: e.to_string(),
+            ids,
+            primary: text("primary"),
+            question: text("question"),
+            graph: text("graph"),
+            native,
+            input: text("input"),
+            hash: text("hash"),
+            rules,
+            syntax,
+        })
     }
 }
 
@@ -160,12 +184,14 @@ pub fn own_file(graph: &str, kind: &str, key: &Key, ext: &str) -> PathBuf {
 
 /// Creates the folder of a file under `.graph/`, and `.graph/.gitignore` with the first one.
 pub fn make_dir(graph: &str, file: &Path) -> Result<()> {
-    let dir = file.parent().unwrap();
+    let resolved = base::resolve_path_following_dangling(file)?;
+    let dir = resolved.parent().unwrap();
     if dir.is_dir() {
         return Ok(());
     }
     fs::create_dir_all(dir).map_err(|e| Error::os(&e, dir))?;
-    let ignore = state_dir(graph).join(".gitignore");
+    let state = base::resolve_path_following_dangling(&state_dir(graph))?;
+    let ignore = state.join(".gitignore");
     if !ignore.exists() {
         fs::write(&ignore, "*\n").map_err(|e| Error::os(&e, &ignore))?;
     }
@@ -209,24 +235,78 @@ fn native_pointer(n: &Native) -> PathBuf {
 }
 
 pub fn find(caller: &Caller) -> Option<Found> {
-    let by_thread = caller.thread.as_deref().and_then(thread_pointer).and_then(|p| read_pointer(&p, None));
-    by_thread
-        .or_else(|| caller.native.as_ref().and_then(|n| read_pointer(&native_pointer(n), Some(&n.id))))
-        .or_else(|| beside_graphs(caller))
+    let mut cands: Vec<Found> = Vec::new();
+    let mut push_unique = |f: Found| {
+        if !cands.iter().any(|x| x.graph == f.graph && x.key == f.key) {
+            cands.push(f);
+        }
+    };
+    if let Some(f) = caller.thread.as_deref().and_then(thread_pointer).and_then(|p| read_pointer(&p, None)) {
+        if Path::new(&f.graph).exists() {
+            push_unique(f);
+        }
+    }
+    if let Some(f) = caller.native.as_ref().and_then(|n| read_pointer(&native_pointer(n), Some(&n.id))) {
+        if Path::new(&f.graph).exists() {
+            push_unique(f);
+        }
+    }
+    for f in beside_graphs_all(caller) {
+        push_unique(f);
+    }
+    if cands.is_empty() {
+        return None;
+    }
+
+    // Rank by active mode (`on` > `ended`; ignore `off` and write-only logs with no mode event),
+    // then newest `on`/`joined` timestamp. Refuse ambiguous ties across distinct graphs.
+    let mut ranked: Vec<(u8, String, Found)> = Vec::new();
+    for f in cands {
+        let s = load_session(&f.graph, &f.key);
+        let Some(mode_t) = s.latest_mode_t().map(str::to_string) else {
+            continue;
+        };
+        let tier = match s.state() {
+            "on" => 2u8,
+            "ended" => 1u8,
+            _ => continue,
+        };
+        ranked.push((tier, mode_t, f));
+    }
+    if ranked.is_empty() {
+        return None;
+    }
+    ranked.sort_by(|a, b| (b.0, b.1.as_str()).cmp(&(a.0, a.1.as_str())));
+    let top_tier = ranked[0].0;
+    let top_t = ranked[0].1.as_str();
+    let tied_distinct_graphs = ranked
+        .iter()
+        .skip(1)
+        .take_while(|r| r.0 == top_tier && r.1.as_str() == top_t)
+        .any(|r| r.2.graph != ranked[0].2.graph);
+    if tied_distinct_graphs {
+        return None;
+    }
+    Some(ranked.into_iter().next().unwrap().2)
 }
 
-fn beside_graphs(caller: &Caller) -> Option<Found> {
+fn beside_graphs_all(caller: &Caller) -> Vec<Found> {
     let keys = caller.keys();
     if keys.is_empty() {
-        return None;
+        return Vec::new();
     }
     let graphs: IndexSet<String> =
         caller.roots.iter().flat_map(|r| graph::find_under(r)).map(|p| base::realpath(&p).to_string_lossy().into_owned()).collect();
-    graphs.into_iter().find_map(|graph| {
+    let mut out = Vec::new();
+    for graph in graphs {
         let acted = caller.native.as_ref().and_then(|n| fs::read_to_string(alias(&graph, n)).ok()).and_then(|k| Key::parse(base::strip(&k)));
-        let key = keys.iter().cloned().chain(acted).find(|k| log_path(&graph, k).is_file())?;
-        Some(Found { graph, key })
-    })
+        for k in keys.iter().cloned().chain(acted) {
+            if log_path(&graph, &k).is_file() && !out.iter().any(|x: &Found| x.graph == graph && x.key == k) {
+                out.push(Found { graph: graph.clone(), key: k });
+            }
+        }
+    }
+    out
 }
 
 fn alias(graph: &str, n: &Native) -> PathBuf {
@@ -283,6 +363,14 @@ impl Session {
         self.events.iter().rev().find(|e| e.e == "on").and_then(|e| e.question.as_deref())
     }
 
+    pub fn graph(&self) -> Option<&str> {
+        self.events.iter().rev().find(|e| e.e == "on").and_then(|e| e.graph.as_deref())
+    }
+
+    pub fn latest_mode_t(&self) -> Option<&str> {
+        self.events.iter().rev().find(|e| e.e == "on" || e.e == "joined").map(|e| e.t.as_str())
+    }
+
     pub fn since(&self) -> Option<&str> {
         self.events.iter().rev().find(|e| e.e == "seen" || e.e == "on").map(|e| e.t.as_str())
     }
@@ -335,6 +423,15 @@ impl Session {
             .rev()
             .find(|e| e.e == "on" || e.e == "joined" || (e.e == "nudge" && e.rules))
             .map(|e| e.t.as_str());
+        let last_syntax_idx = self
+            .events
+            .iter()
+            .rposition(|e| e.e == "on" || e.e == "joined" || (e.e == "nudge" && (e.rules || e.syntax)));
+        let last_syntax_t = last_syntax_idx.map(|i| self.events[i].t.as_str());
+        let seen_since_syntax = match last_syntax_idx {
+            Some(i) => self.events[i + 1..].iter().filter(|e| e.e == "seen").count(),
+            None => self.events.iter().filter(|e| e.e == "seen").count(),
+        };
         WriteGap {
             seen_since_write,
             last_write_or_on_t,
@@ -342,6 +439,8 @@ impl Session {
             seen_since_nudge,
             last_nudge_or_write_t,
             last_rules_t,
+            last_syntax_t,
+            seen_since_syntax,
         }
     }
 
@@ -379,20 +478,29 @@ pub struct WriteGap<'a> {
     pub seen_since_nudge: usize,
     pub last_nudge_or_write_t: Option<&'a str>,
     pub last_rules_t: Option<&'a str>,
+    pub last_syntax_t: Option<&'a str>,
+    pub seen_since_syntax: usize,
 }
 
 /// Records a graph write to the caller's session log even when research mode is off (if the
 /// caller has a session/thread key), so active conversations watching the same graph see external
 /// CLI/splice edits in their `prompt` hook while the writer's own hooks stay silent.
-pub fn log_write_any(graph: &str, caller: &Caller, act: Option<&Active>, ids: &[String], hash: Option<&str>) -> Result<()> {
+pub fn log_write_any(
+    graph: &str,
+    caller: &Caller,
+    act: Option<&Active>,
+    ids: &[String],
+    primary: Option<&str>,
+    hash: Option<&str>,
+) -> Result<()> {
     if ids.is_empty() {
         return Ok(());
     }
     if let Some(a) = act {
-        return append(&a.graph, &a.session.key, New::Write { ids, hash });
+        return append(&a.graph, &a.session.key, New::Write { ids, primary, hash });
     }
     if let Some(key) = caller.keys().into_iter().next() {
-        return append(graph, &key, New::Write { ids, hash });
+        return append(graph, &key, New::Write { ids, primary, hash });
     }
     Ok(())
 }

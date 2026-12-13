@@ -200,6 +200,25 @@ class PromptTest(HookCase):
         self.assertNotIn("연구 모드 켜짐 (", txt_t)  # pulse skipped on newcomer turn
         self.assertLessEqual(size(txt_t), 9000)
 
+    def test_changes_budget_preserves_exact_omitted_count_across_truncation(self):
+        self.turn_on(A, "data-q")
+        kb = self.turn_on(B, "data-q")
+        # 10 long peer records -> truncated first to 6 (+4), then trimmed further by 2,400 B budget
+        long_ids = []
+        for i in range(10):
+            lid = f"peer-change-item-{i:02d}-" + ("z" * 45)
+            long_ids.append(lid)
+            self.rgraph("add", "claim", lid, "--title", f"동료 변경 {i}",
+                        "--text", f"동료 대화에서 기록한 매우 긴 한글 변경 내역 항목 번호 {i:02d}의 핵심 결론 문장입니다.",
+                        "--under", "data-q", session=B)
+        self.log_append(kb, "write", ids=long_ids)
+        text = self.context(self.hook("prompt", self.payload(A, "UserPromptSubmit", prompt="check-counts")))
+        shown_items = [l for l in text.splitlines() if l.startswith("- 다른 대화 ")]
+        import re
+        m = re.search(r"- … (\d+)건 더 — rgraph show <id>", text)
+        self.assertIsNotNone(m, text)
+        self.assertEqual(len(shown_items) + int(m.group(1)), 10, text)
+
 
 class SessionEndTest(HookCase):
     def test_end_turns_the_mode_off(self):

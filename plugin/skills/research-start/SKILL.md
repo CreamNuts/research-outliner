@@ -28,7 +28,7 @@ separate it with `--` (e.g. `"<plugin root>/bin/rgraph" on -- <question-id>`).
 
 While the mode is on, hooks re-inject the rules after compaction and when the conversation changes agent, and tell
 you when another conversation changed a record in your scope (or a cross-branch `uses` dependency). Always read
-and write `graph.jsonl` through the `rgraph` CLI (`add`, `outcome`, `position`, `set`), never by directly editing
+and write `graph.jsonl` through the `rgraph` CLI (`brief`, `find`, `scope`, `add`, `outcome`, `position`, `set`, `apply`), never by directly editing
 the file. A conversation that never runs this skill sees none of it.
 
 ## Then

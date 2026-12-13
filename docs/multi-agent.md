@@ -48,9 +48,9 @@ flowchart LR
 
 Antigravity differs from Claude Code and Codex in four concrete ways, each handled cleanly without special-case hacks scattered across the codebase:
 
-1. **No `SessionStart(compact)` event:** Antigravity does not emit a compaction lifecycle hook. `hooks::maybe_pulse` compensates by tracking `last_rules_t` and re-injecting compact rules + outline + active focus scope (or open-branch brief, strictly within `HOOK_BUDGET`) once `>= 8` hours have passed since the last `on`, `joined`, or rules-bearing `nudge`.
+1. **No `SessionStart(compact)` event:** Antigravity does not emit a compaction lifecycle hook. `hooks::maybe_pulse` compensates in two tiers: a lightweight ~450 B CLI quick-reference (`nudge.syntax: true`) after `>= 2` hours or `>= 15` turns to prevent long-session CLI syntax amnesia, and a full compact rules + outline + active focus refresh (`nudge.rules: true`, strictly within `HOOK_BUDGET`) once `>= 8` hours have passed since the last `on`, `joined`, or `rules`-bearing `nudge`.
 2. **`PreInvocation` fires before *every* model call (and during autonomous wakeups):** Unlike `UserPromptSubmit`, Antigravity invokes `PreInvocation` repeatedly during multi-step tool execution for a single user turn, and also with an unchanged `lastUserInput` when background tasks or delegated runs wake the agent hours later. `hooks::prompt` stores `sha1(lastUserInput)[..12]` inside each `seen` event and skips rapid intra-turn tool calls, while allowing re-evaluation whenever `>= 20` minutes have elapsed since the previous `seen` or a fresh turn (`invocationNum == 1`) arrives `>= 1` minute later.
-3. **Plain-text `$research-*` triggers in T3 Code:** T3 Code's skill picker inserts `$research-start`, `$research-where`, `$research-explain`, or `$research-import` as plain text into Antigravity. `plugin/rules/AGENTS.md` (always loaded by Antigravity) maps those exact triggers to the corresponding `SKILL.md` under `${GEMINI_HOME:-$HOME/.gemini}/config/plugins/research/skills/`, while keeping research mode strictly opt-in.
+3. **Plain-text `$research-*` triggers in T3 Code:** T3 Code's skill picker inserts `$research-start`, `$research-where`, `$research-explain`, or `$research-import` as plain text into Antigravity. `plugin/rules/AGENTS.md` (always loaded by Antigravity) maps those exact triggers to the corresponding `SKILL.md` under `${GEMINI_HOME:-$HOME/.gemini}/config/plugins/research/skills/`, instructs reading `SKILL.md` with the agent's file-reading tool (avoiding shell `cat` output truncation on long skills), and keeps research mode strictly opt-in.
 4. **No `!command` preprocessing in skill prompts:** Claude Code executes `` !`rgraph ...` `` lines before delivering a `SKILL.md` to the model; Codex and Antigravity do not. Every skill instructs the agent to run `"<plugin root>/bin/rgraph" ...` directly via its shell tool whenever the preprocessed block is still a literal command string.
 
 ## 4. Read-Only `$HOME` & Sandbox Resilience
@@ -60,9 +60,11 @@ Multi-agent hosts frequently run agent shell commands inside a filesystem sandbo
 ### Project-local fallback discovery (`sessions::find`)
 
 1. First, check fast pointers in `~/.research-graph/threads/` and `~/.research-graph/sessions/`.
-2. If `$HOME` is read-only, pointer writes fail silently (`let _ = ...`) and `sessions::find` falls back to `beside_graphs(caller)`:
+2. If `$HOME` is read-only, pointer writes fail silently (`let _ = ...`) and `sessions::find` collects all candidate graphs via `beside_graphs_all(caller)`:
    - Scans `caller.roots` (`cwd` and Antigravity's `workspacePaths`) for `graph.jsonl` files declaring `research-graph/v3`, bounded to `MAX_DEPTH = 3`, `MAX_DIRS = 300`, `MAX_ENTRIES = 1,000`, skipping heavy build/data directories (`node_modules`, `__pycache__`, `venv`, `.venv`, `site-packages`, `target`, `dist`, `build`, `data`, `runs`).
-   - Looks up `.graph/sessions/<key>.jsonl`, and also reads project-local `.graph/natives/<encoded-native>.key` aliases written whenever a native session operates under a shared `t3:<thread_id>` key.
+   - Looks up `.graph/sessions/<key>.jsonl` and `.graph/natives/<encoded-native>.key` aliases, ignores `off` and mode-off write-only logs, ranks active `on` above `ended` by latest `on`/`joined` timestamp, and refuses ambiguous ties across distinct graphs.
+3. Explicit `rgraph off --graph <path>` verifies both that `<path>` exists on disk and that the session log's latest `on.graph` resolves to that exact canonical graph, preventing sibling files in the same directory from accidentally toggling off an unrelated active graph.
+4. For hosts or delegated subagents that prefer typed tool schemas over shell CLI commands, the same static binary also exposes an opt-in stdio MCP server (`rgraph mcp`) requiring explicit absolute `graph` or unambiguous `project_dir` paths on every request so multi-worktree/multi-session hosts never misattribute reads or writes.
 
 ### Symlink vs. atomic copy in `rgraph setup --apply`
 

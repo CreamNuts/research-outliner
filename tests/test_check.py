@@ -214,6 +214,77 @@ class CheckTest(ProjectCase):
         self.assertIn("`oc-0` open인데 supports 근거 있음", scoped.stdout)
         self.assertNotIn("`oc-1`", scoped.stdout)
 
+    def test_unicode_separators_malformed_nested_cycles_and_direct_stale_not_folded(self):
+        # 1. Raw Unicode line separators (U+2028, U+2029, U+0085) inside valid JSONL pass check and round-trip
+        p_uni = Path(self.tmp) / "unicode.jsonl"
+        p_uni.write_text(
+            '{"schema":"research-graph/v3","project":"uni"}\n'
+            '{"id":"q1","kind":"Question","text":"Line\u2028sep\u2029next\u0085ok","status":"open","at":"2026-01-01"}\n',
+            encoding="utf-8",
+        )
+        r_uni = run("--graph", p_uni, "check")
+        self.assertEqual(r_uni.returncode, 0, r_uni.stdout)
+        r_add = run("--graph", p_uni, "add", "claim", "c1", "--text", "Round-trip ok.", "--under", "q1")
+        self.assertEqual(r_add.returncode, 0, r_add.stderr)
+        self.assertEqual(run("--graph", p_uni, "check").returncode, 0)
+
+        # 2. Malformed nested fields (`outcomes: ["lost"]`) fail check and block unrelated writes
+        p_bad = Path(self.tmp) / "malformed_nested.jsonl"
+        p_bad.write_text(
+            '{"schema":"research-graph/v3","project":"bad"}\n'
+            '{"id":"q1","kind":"Question","text":"Root?","status":"open","at":"2026-01-01"}\n'
+            '{"id":"w1","kind":"Work","text":"Planned.","status":"planned","at":"2026-01-01","under":"q1","outcomes":["lost"]}\n',
+            encoding="utf-8",
+        )
+        r_bad = run("--graph", p_bad, "check")
+        self.assertEqual(r_bad.returncode, 1, r_bad.stdout)
+        self.assertIn("outcomes[0]", r_bad.stdout)
+        r_mut = run("--graph", p_bad, "add", "claim", "c1", "--text", "Blocked.", "--under", "q1")
+        self.assertEqual(r_mut.returncode, 1)
+        self.assertIn("손상되어 쓰기를 중단", r_mut.stderr)
+
+        # 3. Multi-hop Question `under` cycle fails check, blocks `set`, and flags outline
+        p_cyc = Path(self.tmp) / "cycle.jsonl"
+        p_cyc.write_text(
+            '{"schema":"research-graph/v3","project":"cyc"}\n'
+            '{"id":"qa","kind":"Question","text":"A?","status":"open","at":"2026-01-01","under":"qb"}\n'
+            '{"id":"qb","kind":"Question","text":"B?","status":"open","at":"2026-01-01","under":"qa"}\n',
+            encoding="utf-8",
+        )
+        r_cyc = run("--graph", p_cyc, "check")
+        self.assertEqual(r_cyc.returncode, 1, r_cyc.stdout)
+        self.assertIn("순환", r_cyc.stdout)
+        r_ol = run("--graph", p_cyc, "outline")
+        self.assertIn("순환/고립 질문 2개", r_ol.stdout)
+        r_br = run("--graph", p_cyc, "brief")
+        self.assertEqual(r_br.returncode, 1)
+        self.assertIn("질문 순환", r_br.stdout)
+
+        # `set` refuses creating a 2-hop cycle on a valid tree
+        r_set_cyc = self.rgraph("set", "root-q", "--under", "data-q")
+        self.assertEqual(r_set_cyc.returncode, 1)
+        self.assertIn("순환", r_set_cyc.stderr)
+
+        # 4. Direct-outcome stale parent (day 2) is NOT folded onto child stale (day 3)
+        p_dir = Path(self.tmp) / "direct_stale.jsonl"
+        rows = [
+            {"schema": "research-graph/v3", "project": "direct-stale"},
+            {"id": "parent-q", "kind": "Question", "title": "부모", "text": "P?", "status": "open", "at": "2026-01-01",
+             "positions": [{"at": "2026-01-01", "text": "P1."}]},
+            {"id": "child-q", "kind": "Question", "title": "자식", "text": "C?", "status": "open", "at": "2026-01-01",
+             "under": "parent-q", "positions": [{"at": "2026-01-01", "text": "C1."}]},
+            {"id": "wp", "kind": "Work", "text": "Direct work.", "status": "done", "at": "2026-01-02", "under": "parent-q",
+             "outcomes": [{"at": "2026-01-02", "text": "Day 2."}]},
+            {"id": "wc", "kind": "Work", "text": "Child work.", "status": "done", "at": "2026-01-03", "under": "child-q",
+             "outcomes": [{"at": "2026-01-03", "text": "Day 3."}]},
+        ]
+        p_dir.write_text("\n".join(json.dumps(x, ensure_ascii=False) for x in rows) + "\n", encoding="utf-8")
+        r_dir = run("--graph", p_dir, "check")
+        self.assertEqual(r_dir.returncode, 0)
+        self.assertIn("`parent-q` 하위 최신 결과(2026-01-02)가 현재 입장(2026-01-01)", r_dir.stdout)
+        self.assertIn("`child-q` 하위 최신 결과(2026-01-03)가 현재 입장(2026-01-01)", r_dir.stdout)
+        self.assertNotIn("같은 결과로 낡음", r_dir.stdout)
+
 
 if __name__ == "__main__":
     unittest.main()

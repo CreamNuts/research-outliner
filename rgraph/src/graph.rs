@@ -53,10 +53,42 @@ pub fn valid_id(s: &str) -> bool {
     ID_RE.is_match(s)
 }
 
+/// Valid stable outcome ID: kebab-case, never purely numeric (avoids colliding with 1-based `#N`
+/// indices in `--amend`) and never the reserved keyword `latest`.
+pub fn valid_outcome_id(s: &str) -> bool {
+    valid_id(s) && !s.bytes().all(|b| b.is_ascii_digit()) && !s.eq_ignore_ascii_case("latest")
+}
+
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Dated {
     pub at: String,
+    pub ts: Option<String>,
     pub text: String,
+    pub reviewed_at: Option<String>,
+    pub reviewed_ts: Option<String>,
+    pub covers: Vec<String>,
+}
+
+impl Dated {
+    pub fn new(at: String, ts: Option<String>, text: String, covers: Vec<String>) -> Dated {
+        Dated { at, ts, text, reviewed_at: None, reviewed_ts: None, covers }
+    }
+
+    pub fn effective_at(&self) -> &str {
+        match self.reviewed_at.as_deref() {
+            Some(r) if r > self.at.as_str() => r,
+            _ => &self.at,
+        }
+    }
+
+    pub fn effective_ts(&self) -> Option<&str> {
+        match (self.ts.as_deref(), self.reviewed_ts.as_deref()) {
+            (Some(a), Some(b)) => Some(if b >= a { b } else { a }),
+            (None, Some(b)) => Some(b),
+            (Some(a), None) => Some(a),
+            (None, None) => None,
+        }
+    }
 }
 
 #[derive(Clone, Debug, PartialEq, Eq)]
@@ -80,10 +112,40 @@ pub struct Show {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Outcome {
+    pub id: Option<String>,
     pub at: String,
+    pub ts: Option<String>,
     pub text: String,
     pub bears: Vec<Bear>,
     pub shows: Vec<Show>,
+}
+
+impl Outcome {
+    /// Canonical Work+outcome reference string (e.g. `w1#o2` or `w1#2`).
+    pub fn qualified_ref(&self, work_id: &str, idx: usize) -> String {
+        match self.id.as_deref() {
+            Some(oid) => format!("{work_id}#{oid}"),
+            None => format!("{work_id}#{}", idx + 1),
+        }
+    }
+}
+
+#[derive(Clone, Debug, PartialEq, Eq)]
+pub enum StaleReason {
+    Direct(String),
+    Ancestor(String),
+}
+
+impl StaleReason {
+    pub fn date(&self) -> &str {
+        match self {
+            StaleReason::Direct(d) | StaleReason::Ancestor(d) => d,
+        }
+    }
+
+    pub fn is_direct(&self) -> bool {
+        matches!(self, StaleReason::Direct(_))
+    }
 }
 
 /// Short deterministic fingerprint of one outcome's `(at, text)` for optimistic `--amend` checks.
@@ -106,6 +168,7 @@ pub struct Record {
     pub text: String,
     pub status: String,
     pub at: String,
+    pub ts: Option<String>,
     pub under: Option<String>,
     pub in_conv: Option<String>,
     pub replaces: Vec<Replace>,
@@ -131,7 +194,7 @@ pub struct Record {
 }
 
 const KNOWN_KEYS: &[&str] = &[
-    "kind", "id", "title", "text", "status", "at", "under", "in",
+    "kind", "id", "title", "text", "status", "at", "ts", "under", "in",
     "positions", "need", "expect", "outcomes", "ref", "by", "why", "on",
     "replaces", "uses", "was", "body", "detail",
 ];
@@ -145,6 +208,7 @@ impl Record {
             text: String::new(),
             status: String::new(),
             at: String::new(),
+            ts: None,
             under: None,
             in_conv: None,
             replaces: Vec::new(),
@@ -173,16 +237,68 @@ impl Record {
         self.positions.last()
     }
 
+    pub fn next_outcome_id(&self) -> String {
+        let mut n = self.outcomes.len() + 1;
+        loop {
+            let cand = format!("o{n}");
+            if !self.outcomes.iter().any(|o| o.id.as_deref() == Some(cand.as_str())) {
+                return cand;
+            }
+            n += 1;
+        }
+    }
+
+    pub fn find_outcome_index(&self, spec: &str) -> Option<usize> {
+        let s = base::strip(spec);
+        if s.is_empty() {
+            return None;
+        }
+        let trimmed = s.strip_prefix('#').unwrap_or(s);
+        // Purely numeric specs always resolve as 1-based indices so `--amend 1` is unambiguous.
+        if trimmed.bytes().all(|b| b.is_ascii_digit()) {
+            if let Ok(n) = trimmed.parse::<usize>() {
+                if n >= 1 && n <= self.outcomes.len() {
+                    return Some(n - 1);
+                }
+            }
+            return None;
+        }
+        if let Some(i) = self.outcomes.iter().position(|o| o.id.as_deref() == Some(s)) {
+            return Some(i);
+        }
+        self.outcomes.iter().position(|o| o.id.as_deref() == Some(trimmed))
+    }
+
     pub fn latest_date(&self) -> &str {
         let mut best = self.at.as_str();
         for p in &self.positions {
-            if p.at.as_str() > best {
-                best = &p.at;
+            let eff = p.effective_at();
+            if eff > best {
+                best = eff;
             }
         }
         for o in &self.outcomes {
             if o.at.as_str() > best {
                 best = &o.at;
+            }
+        }
+        best
+    }
+
+    pub fn latest_ts(&self) -> &str {
+        let mut best = self.ts.as_deref().unwrap_or("");
+        for p in &self.positions {
+            if let Some(t) = p.effective_ts() {
+                if t > best {
+                    best = t;
+                }
+            }
+        }
+        for o in &self.outcomes {
+            if let Some(t) = o.ts.as_deref() {
+                if t > best {
+                    best = t;
+                }
             }
         }
         best
@@ -198,6 +314,9 @@ impl Record {
         m.insert("text".into(), json!(self.text));
         m.insert("status".into(), json!(self.status));
         m.insert("at".into(), json!(self.at));
+        if let Some(ts) = self.ts.as_deref().filter(|s| !s.is_empty()) {
+            m.insert("ts".into(), json!(ts));
+        }
         if let Some(u) = self.under.as_deref().filter(|s| !s.is_empty()) {
             m.insert("under".into(), json!(u));
         }
@@ -205,7 +324,28 @@ impl Record {
             m.insert("in".into(), json!(i));
         }
         if !self.positions.is_empty() {
-            let ps: Vec<Value> = self.positions.iter().map(|p| json!({"at": p.at, "text": p.text})).collect();
+            let ps: Vec<Value> = self
+                .positions
+                .iter()
+                .map(|p| {
+                    let mut pm = Map::new();
+                    pm.insert("at".into(), json!(p.at));
+                    if let Some(ts) = p.ts.as_deref().filter(|s| !s.is_empty()) {
+                        pm.insert("ts".into(), json!(ts));
+                    }
+                    pm.insert("text".into(), json!(p.text));
+                    if let Some(ra) = p.reviewed_at.as_deref().filter(|s| !s.is_empty()) {
+                        pm.insert("reviewed_at".into(), json!(ra));
+                    }
+                    if let Some(rt) = p.reviewed_ts.as_deref().filter(|s| !s.is_empty()) {
+                        pm.insert("reviewed_ts".into(), json!(rt));
+                    }
+                    if !p.covers.is_empty() {
+                        pm.insert("covers".into(), json!(p.covers));
+                    }
+                    Value::Object(pm)
+                })
+                .collect();
             m.insert("positions".into(), Value::Array(ps));
         }
         if let Some(n) = self.need.as_deref().filter(|s| !s.is_empty()) {
@@ -220,7 +360,13 @@ impl Record {
                 .iter()
                 .map(|o| {
                     let mut om = Map::new();
+                    if let Some(oid) = o.id.as_deref().filter(|s| !s.is_empty()) {
+                        om.insert("id".into(), json!(oid));
+                    }
                     om.insert("at".into(), json!(o.at));
+                    if let Some(ts) = o.ts.as_deref().filter(|s| !s.is_empty()) {
+                        om.insert("ts".into(), json!(ts));
+                    }
                     om.insert("text".into(), json!(o.text));
                     if !o.bears.is_empty() {
                         om.insert("bears".into(), Value::Array(o.bears.iter().map(|b| json!({"dir": b.dir, "claim": b.claim})).collect()));
@@ -280,98 +426,141 @@ impl Record {
         base::dumps(&self.to_value(), false)
     }
 
-    fn from_object(o: &Map<String, Value>, line: usize) -> Option<Record> {
-        let str_opt = |k: &str| o.get(k).and_then(Value::as_str).map(base::strip).filter(|s| !s.is_empty()).map(str::to_string);
-        let str_req = |k: &str| str_opt(k).unwrap_or_default();
-        let str_vec = |k: &str| -> Vec<String> {
-            match o.get(k) {
-                Some(Value::Array(a)) => a.iter().filter_map(Value::as_str).map(base::strip).filter(|s| !s.is_empty()).map(str::to_string).collect(),
-                Some(Value::String(s)) if !base::strip(s).is_empty() => vec![base::strip(s).to_string()],
-                _ => Vec::new(),
+    fn from_object(o: &Map<String, Value>, line: usize) -> std::result::Result<Record, String> {
+        let opt_str = |m: &Map<String, Value>, k: &str| -> std::result::Result<Option<String>, String> {
+            match m.get(k) {
+                None | Some(Value::Null) => Ok(None),
+                Some(Value::String(s)) => Ok(Some(base::strip(s).to_string()).filter(|x| !x.is_empty())),
+                Some(_) => Err(format!("`{k}`는 문자열이어야 함")),
             }
         };
-        let kind = str_opt("kind")?;
-        let id = str_opt("id")?;
-        let positions = o
-            .get("positions")
-            .and_then(Value::as_array)
-            .map(|a| {
-                a.iter()
-                    .filter_map(|v| {
-                        let m = v.as_object()?;
-                        Some(Dated {
-                            at: m.get("at").and_then(Value::as_str).map(base::strip).unwrap_or("").to_string(),
-                            text: m.get("text").and_then(Value::as_str).map(base::strip).unwrap_or("").to_string(),
-                        })
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        let outcomes = o
-            .get("outcomes")
-            .and_then(Value::as_array)
-            .map(|a| {
-                a.iter()
-                    .filter_map(|v| {
-                        let m = v.as_object()?;
-                        let bears = m
-                            .get("bears")
-                            .and_then(Value::as_array)
-                            .map(|ba| {
-                                ba.iter()
-                                    .filter_map(|bv| {
-                                        let bm = bv.as_object()?;
-                                        Some(Bear {
-                                            dir: bm.get("dir").and_then(Value::as_str).map(base::strip).unwrap_or("").to_string(),
-                                            claim: bm.get("claim").and_then(Value::as_str).map(base::strip).unwrap_or("").to_string(),
-                                        })
-                                    })
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        let shows = m
-                            .get("shows")
-                            .and_then(Value::as_array)
-                            .map(|sa| {
-                                sa.iter()
-                                    .filter_map(|sv| {
-                                        let sm = sv.as_object()?;
-                                        Some(Show {
-                                            dir: sm.get("dir").and_then(Value::as_str).map(base::strip).unwrap_or("").to_string(),
-                                            path: sm.get("path").and_then(Value::as_str).map(base::strip).unwrap_or("").to_string(),
-                                            caption: sm.get("caption").and_then(Value::as_str).map(base::strip).unwrap_or("").to_string(),
-                                        })
-                                    })
-                                    .collect()
-                            })
-                            .unwrap_or_default();
-                        Some(Outcome {
-                            at: m.get("at").and_then(Value::as_str).map(base::strip).unwrap_or("").to_string(),
-                            text: m.get("text").and_then(Value::as_str).map(base::strip).unwrap_or("").to_string(),
-                            bears,
-                            shows,
-                        })
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
-        let replaces = o
-            .get("replaces")
-            .and_then(Value::as_array)
-            .map(|a| {
-                a.iter()
-                    .filter_map(|v| match v {
-                        Value::String(s) if !base::strip(s).is_empty() => Some(Replace { id: base::strip(s).to_string(), why: None }),
-                        Value::Object(m) => {
-                            let rid = m.get("id").and_then(Value::as_str).map(base::strip).filter(|s| !s.is_empty())?.to_string();
-                            let why = m.get("why").and_then(Value::as_str).map(base::strip).filter(|s| !s.is_empty()).map(str::to_string);
-                            Some(Replace { id: rid, why })
+        let req_str_or_empty = |m: &Map<String, Value>, k: &str| -> std::result::Result<String, String> {
+            Ok(opt_str(m, k)?.unwrap_or_default())
+        };
+        let opt_str_vec = |m: &Map<String, Value>, k: &str| -> std::result::Result<Vec<String>, String> {
+            match m.get(k) {
+                None | Some(Value::Null) => Ok(Vec::new()),
+                Some(Value::String(s)) => {
+                    let t = base::strip(s);
+                    Ok(if t.is_empty() { Vec::new() } else { vec![t.to_string()] })
+                }
+                Some(Value::Array(a)) => {
+                    let mut out = Vec::with_capacity(a.len());
+                    for (idx, item) in a.iter().enumerate() {
+                        let Some(s) = item.as_str() else {
+                            return Err(format!("`{k}[{idx}]`는 문자열이어야 함"));
+                        };
+                        let t = base::strip(s);
+                        if !t.is_empty() {
+                            out.push(t.to_string());
                         }
-                        _ => None,
-                    })
-                    .collect()
-            })
-            .unwrap_or_default();
+                    }
+                    Ok(out)
+                }
+                Some(_) => Err(format!("`{k}`는 문자열 배열이어야 함")),
+            }
+        };
+
+        let kind = opt_str(o, "kind")?.ok_or_else(|| "`kind` 없음".to_string())?;
+        let id = opt_str(o, "id")?.ok_or_else(|| "`id` 없음".to_string())?;
+
+        let mut positions = Vec::new();
+        match o.get("positions") {
+            None | Some(Value::Null) => {}
+            Some(Value::Array(a)) => {
+                for (idx, v) in a.iter().enumerate() {
+                    let Some(m) = v.as_object() else {
+                        return Err(format!("`positions[{idx}]`는 객체여야 함"));
+                    };
+                    positions.push(Dated {
+                        at: req_str_or_empty(m, "at").map_err(|e| format!("positions[{idx}].{e}"))?,
+                        ts: opt_str(m, "ts").map_err(|e| format!("positions[{idx}].{e}"))?,
+                        text: req_str_or_empty(m, "text").map_err(|e| format!("positions[{idx}].{e}"))?,
+                        reviewed_at: opt_str(m, "reviewed_at").map_err(|e| format!("positions[{idx}].{e}"))?,
+                        reviewed_ts: opt_str(m, "reviewed_ts").map_err(|e| format!("positions[{idx}].{e}"))?,
+                        covers: opt_str_vec(m, "covers").map_err(|e| format!("positions[{idx}].{e}"))?,
+                    });
+                }
+            }
+            Some(_) => return Err("`positions`는 배열이어야 함".to_string()),
+        }
+
+        let mut outcomes = Vec::new();
+        match o.get("outcomes") {
+            None | Some(Value::Null) => {}
+            Some(Value::Array(a)) => {
+                for (idx, v) in a.iter().enumerate() {
+                    let Some(m) = v.as_object() else {
+                        return Err(format!("`outcomes[{idx}]`는 객체여야 함"));
+                    };
+                    let mut bears = Vec::new();
+                    match m.get("bears") {
+                        None | Some(Value::Null) => {}
+                        Some(Value::Array(ba)) => {
+                            for (bi, bv) in ba.iter().enumerate() {
+                                let Some(bm) = bv.as_object() else {
+                                    return Err(format!("`outcomes[{idx}].bears[{bi}]`는 객체여야 함"));
+                                };
+                                bears.push(Bear {
+                                    dir: req_str_or_empty(bm, "dir").map_err(|e| format!("outcomes[{idx}].bears[{bi}].{e}"))?,
+                                    claim: req_str_or_empty(bm, "claim").map_err(|e| format!("outcomes[{idx}].bears[{bi}].{e}"))?,
+                                });
+                            }
+                        }
+                        Some(_) => return Err(format!("`outcomes[{idx}].bears`는 배열이어야 함")),
+                    }
+                    let mut shows = Vec::new();
+                    match m.get("shows") {
+                        None | Some(Value::Null) => {}
+                        Some(Value::Array(sa)) => {
+                            for (si, sv) in sa.iter().enumerate() {
+                                let Some(sm) = sv.as_object() else {
+                                    return Err(format!("`outcomes[{idx}].shows[{si}]`는 객체여야 함"));
+                                };
+                                shows.push(Show {
+                                    dir: req_str_or_empty(sm, "dir").map_err(|e| format!("outcomes[{idx}].shows[{si}].{e}"))?,
+                                    path: req_str_or_empty(sm, "path").map_err(|e| format!("outcomes[{idx}].shows[{si}].{e}"))?,
+                                    caption: req_str_or_empty(sm, "caption").map_err(|e| format!("outcomes[{idx}].shows[{si}].{e}"))?,
+                                });
+                            }
+                        }
+                        Some(_) => return Err(format!("`outcomes[{idx}].shows`는 배열이어야 함")),
+                    }
+                    outcomes.push(Outcome {
+                        id: opt_str(m, "id").map_err(|e| format!("outcomes[{idx}].{e}"))?,
+                        at: req_str_or_empty(m, "at").map_err(|e| format!("outcomes[{idx}].{e}"))?,
+                        ts: opt_str(m, "ts").map_err(|e| format!("outcomes[{idx}].{e}"))?,
+                        text: req_str_or_empty(m, "text").map_err(|e| format!("outcomes[{idx}].{e}"))?,
+                        bears,
+                        shows,
+                    });
+                }
+            }
+            Some(_) => return Err("`outcomes`는 배열이어야 함".to_string()),
+        }
+
+        let mut replaces = Vec::new();
+        match o.get("replaces") {
+            None | Some(Value::Null) => {}
+            Some(Value::Array(a)) => {
+                for (idx, v) in a.iter().enumerate() {
+                    match v {
+                        Value::String(s) if !base::strip(s).is_empty() => {
+                            replaces.push(Replace { id: base::strip(s).to_string(), why: None });
+                        }
+                        Value::Object(m) => {
+                            let rid = opt_str(m, "id")
+                                .map_err(|e| format!("replaces[{idx}].{e}"))?
+                                .ok_or_else(|| format!("`replaces[{idx}].id` 없음"))?;
+                            let why = opt_str(m, "why").map_err(|e| format!("replaces[{idx}].{e}"))?;
+                            replaces.push(Replace { id: rid, why });
+                        }
+                        _ => return Err(format!("`replaces[{idx}]`는 문자열 또는 {{\"id\":…}} 객체여야 함")),
+                    }
+                }
+            }
+            Some(_) => return Err("`replaces`는 배열이어야 함".to_string()),
+        }
 
         let mut extra = Map::new();
         for (k, v) in o {
@@ -380,28 +569,29 @@ impl Record {
             }
         }
 
-        Some(Record {
+        Ok(Record {
             kind,
             id,
-            title: str_opt("title"),
-            text: str_req("text"),
-            status: str_req("status"),
-            at: str_req("at"),
-            under: str_opt("under"),
-            in_conv: str_opt("in"),
+            title: opt_str(o, "title")?,
+            text: req_str_or_empty(o, "text")?,
+            status: req_str_or_empty(o, "status")?,
+            at: req_str_or_empty(o, "at")?,
+            ts: opt_str(o, "ts")?,
+            under: opt_str(o, "under")?,
+            in_conv: opt_str(o, "in")?,
             replaces,
-            uses: str_vec("uses"),
-            was: str_vec("was"),
-            body: str_opt("body"),
-            detail: str_opt("detail"),
+            uses: opt_str_vec(o, "uses")?,
+            was: opt_str_vec(o, "was")?,
+            body: opt_str(o, "body")?,
+            detail: opt_str(o, "detail")?,
             positions,
-            need: str_opt("need"),
-            expect: str_opt("expect"),
-            refs: str_vec("ref"),
+            need: opt_str(o, "need")?,
+            expect: opt_str(o, "expect")?,
+            refs: opt_str_vec(o, "ref")?,
             outcomes,
-            by: str_opt("by"),
-            why: str_opt("why"),
-            on: str_vec("on"),
+            by: opt_str(o, "by")?,
+            why: opt_str(o, "why")?,
+            on: opt_str_vec(o, "on")?,
             extra,
             line,
         })
@@ -587,27 +777,130 @@ impl Graph {
     pub fn stale_date(&self, q: &Record) -> Option<String> {
         let cur = q.position()?;
         let latest = self.latest_outcome_date(&q.id)?;
-        (latest.as_str() > cur.at.as_str()).then_some(latest)
+        (latest.as_str() > cur.effective_at()).then_some(latest)
     }
 
-    /// Actionable staleness for UI/checks: flags immediately when a direct Work under `q` has a
-    /// newer outcome, and gives indirect ancestor Questions a 7-day grace window so deep trees
-    /// don't trigger daily copy-paste position updates on every leaf run.
-    pub fn effective_stale_date(&self, q: &Record) -> Option<String> {
+    /// Actionable staleness with explicit cause: flags immediately when a direct Work under `q`
+    /// has a newer unreviewed outcome (returning the DIRECT outcome date so it is never wrongly
+    /// folded onto a child's newer date, and preserving partial `--hold --covers` isolation),
+    /// while giving indirect ancestor Questions a 7-day grace window.
+    pub fn effective_stale(&self, q: &Record) -> Option<StaleReason> {
         const ANCESTOR_STALE_GRACE_DAYS: i64 = 7;
         let cur = q.position()?;
+        let direct_unreviewed = self
+            .unreviewed_direct_outcomes(q)
+            .into_iter()
+            .map(|(_, _, o)| o.at.as_str())
+            .filter(|d| !d.is_empty() && *d > cur.at.as_str())
+            .max();
+        if let Some(direct) = direct_unreviewed {
+            return Some(StaleReason::Direct(direct.to_string()));
+        }
+        let cur_at = cur.effective_at();
         let latest = self.latest_outcome_date(&q.id)?;
-        if latest.as_str() <= cur.at.as_str() {
-            return None;
+        if latest.as_str() > cur_at && base::days_between(cur_at, &latest).is_none_or(|d| d >= ANCESTOR_STALE_GRACE_DAYS) {
+            return Some(StaleReason::Ancestor(latest));
         }
-        let direct_stale = self
-            .direct_latest_outcome_date(&q.id)
-            .is_some_and(|d| d.as_str() > cur.at.as_str());
-        if direct_stale || base::days_between(&cur.at, &latest).is_none_or(|d| d >= ANCESTOR_STALE_GRACE_DAYS) {
-            Some(latest)
-        } else {
-            None
+        None
+    }
+
+    pub fn effective_stale_date(&self, q: &Record) -> Option<String> {
+        self.effective_stale(q).map(|r| r.date().to_string())
+    }
+
+    /// Current direct Work outcome refs stamped with their content hash (`work#oN@hash8`) for
+    /// auto-recording position coverage so subsequent amendments re-surface for review.
+    pub fn direct_outcome_refs(&self, qid: &str) -> Vec<String> {
+        let mut out = Vec::new();
+        for w in self.under(qid).into_iter().filter(|r| r.kind == "Work") {
+            for (idx, o) in w.outcomes.iter().enumerate() {
+                out.push(format!("{}@{}", o.qualified_ref(&w.id, idx), outcome_hash(o)));
+            }
         }
+        out
+    }
+
+    /// Direct Work outcomes under `q` that are unreviewed: either newer than `q`'s latest position
+    /// (by date or intra-day `ts`) without a matching `covers` hash, OR previously covered by ref
+    /// whose content hash has since changed via `--amend`.
+    pub fn unreviewed_direct_outcomes<'a>(&'a self, q: &Record) -> Vec<(&'a Record, usize, &'a Outcome)> {
+        let mut out = Vec::new();
+        let cur = q.position();
+        for w in self.under(&q.id).into_iter().filter(|r| r.kind == "Work") {
+            for (idx, o) in w.outcomes.iter().enumerate() {
+                let qref = o.qualified_ref(&w.id, idx);
+                let num_ref = format!("{}#{}", w.id, idx + 1);
+                let cur_hash = outcome_hash(o);
+                let mut exact_covered = false;
+                let mut hash_changed = false;
+                if let Some(p) = cur {
+                    for c in &p.covers {
+                        match c.split_once('@') {
+                            Some((prefix, h)) if prefix == qref || prefix == num_ref => {
+                                if h == cur_hash {
+                                    exact_covered = true;
+                                } else {
+                                    hash_changed = true;
+                                }
+                            }
+                            None if c == &qref || c == &num_ref => {
+                                exact_covered = true;
+                            }
+                            _ => {}
+                        }
+                    }
+                }
+                if exact_covered {
+                    continue;
+                }
+                let newer = hash_changed
+                    || match cur {
+                        None => true,
+                        Some(p) => {
+                            // Compare uncovered outcomes against when the position prose itself was
+                            // written `(p.at, p.ts)` rather than `reviewed_at`/`reviewed_ts`, so a
+                            // partial `--hold --covers w#o2` never hides an uncovered `w#o3`.
+                            if o.at.as_str() > p.at.as_str() {
+                                true
+                            } else if o.at.as_str() == p.at.as_str() {
+                                match (o.ts.as_deref(), p.ts.as_deref()) {
+                                    (Some(ots), Some(pts)) => ots > pts,
+                                    _ => false,
+                                }
+                            } else {
+                                false
+                            }
+                        }
+                    };
+                if newer {
+                    out.push((w, idx, o));
+                }
+            }
+        }
+        out.sort_by(|a, b| {
+            (b.2.at.as_str(), b.2.ts.as_deref().unwrap_or(""), b.0.line, b.1)
+                .cmp(&(a.2.at.as_str(), a.2.ts.as_deref().unwrap_or(""), a.0.line, a.1))
+        });
+        out
+    }
+
+    /// Detailed evidence links bearing on `claim`: `(work_record, outcome_idx, outcome, dir)`.
+    pub fn claim_evidence<'a>(&'a self, claim: &str) -> Vec<(&'a Record, usize, &'a Outcome, &'a str)> {
+        let mut out = Vec::new();
+        for r in self.records.values().filter(|r| r.kind == "Work") {
+            for (idx, o) in r.outcomes.iter().enumerate() {
+                for b in &o.bears {
+                    if self.resolve(&b.claim) == Some(claim) {
+                        out.push((r, idx, o, b.dir.as_str()));
+                    }
+                }
+            }
+        }
+        out.sort_by(|a, b| {
+            (b.2.at.as_str(), b.2.ts.as_deref().unwrap_or(""), b.0.line, b.1)
+                .cmp(&(a.2.at.as_str(), a.2.ts.as_deref().unwrap_or(""), a.0.line, a.1))
+        });
+        out
     }
 
     /// Counts of `(supports, weakens)` bears pointing at `claim` across all Work outcomes.
@@ -666,21 +959,49 @@ impl Graph {
         Ok(())
     }
 
+    /// Stages serialized JSONL to a sibling temporary file and returns `(tmp_path, sha1_12)`.
+    /// Used by `write_atomic` and transactional `apply` (which logs idempotency BEFORE rename).
+    pub fn stage_atomic(&self, path: &str) -> Result<(PathBuf, String)> {
+        let p = Path::new(path);
+        if let Some(dir) = p.parent().filter(|d| !d.as_os_str().is_empty()) {
+            fs::create_dir_all(dir).map_err(|e| Error::os(&e, dir))?;
+        }
+        let tmp = p
+            .parent()
+            .filter(|d| !d.as_os_str().is_empty())
+            .unwrap_or(Path::new("."))
+            .join(format!(".{}.tmp.{}", base::file_name(p), std::process::id()));
+        let content = self.to_jsonl();
+        let hash = base::sha1_hex(content.as_bytes())[..12].to_string();
+        if let Err(e) = fs::write(&tmp, &content) {
+            let _ = fs::remove_file(&tmp);
+            return Err(Error::os(&e, &tmp));
+        }
+        Ok((tmp, hash))
+    }
+
     /// Writes atomically (tmp + rename). Caller should hold `lock_for(path)` across read-modify-write.
     pub fn write_atomic(&self, path: &str) -> Result<()> {
         let p = Path::new(path);
-        if let Some(dir) = p.parent() {
-            fs::create_dir_all(dir).map_err(|e| Error::os(&e, dir))?;
+        let (tmp, _) = self.stage_atomic(path)?;
+        if let Err(e) = fs::rename(&tmp, p) {
+            let _ = fs::remove_file(&tmp);
+            return Err(Error::os(&e, p));
         }
-        let tmp = p.parent().unwrap_or(Path::new(".")).join(format!(".{}.tmp.{}", base::file_name(p), std::process::id()));
-        let content = self.to_jsonl();
-        fs::write(&tmp, content).map_err(|e| Error::os(&e, &tmp))?;
-        fs::rename(&tmp, p).map_err(|e| Error::os(&e, p))
+        Ok(())
     }
 }
 
+/// Canonical lock file path for `graph`, following even dangling `.graph` symlinks so callers
+/// create the target directory rather than failing with `EEXIST` on a dangling symlink.
+pub fn lock_path(graph: &str) -> Result<PathBuf> {
+    let real_graph = base::realpath(Path::new(graph));
+    let raw = real_graph.parent().unwrap_or(Path::new(".")).join(".graph").join("lock");
+    base::resolve_path_following_dangling(&raw)
+}
+
 pub fn lock_for(graph: &str) -> Result<base::Lock> {
-    let p = Path::new(graph).parent().unwrap_or(Path::new(".")).join(".graph").join("lock");
+    let p = lock_path(graph)?;
     if let Some(dir) = p.parent() {
         let ignore = dir.join(".gitignore");
         if !dir.is_dir() {
@@ -699,7 +1020,7 @@ pub fn parse(text: &str, path: &str) -> Graph {
     let mut records: IndexMap<String, Record> = IndexMap::new();
     let mut duplicates = Vec::new();
     let mut bad_lines = Vec::new();
-    for (i, raw) in base::splitlines(text).into_iter().enumerate() {
+    for (i, raw) in base::split_jsonl_lines(text).into_iter().enumerate() {
         let line_no = i + 1;
         let trimmed = base::strip(raw);
         if trimmed.is_empty() {
@@ -719,14 +1040,14 @@ pub fn parse(text: &str, path: &str) -> Graph {
             continue;
         }
         match Record::from_object(&o, line_no) {
-            Some(r) => {
+            Ok(r) => {
                 if records.contains_key(&r.id) {
                     duplicates.push(r);
                 } else {
                     records.insert(r.id.clone(), r);
                 }
             }
-            None => bad_lines.push((line_no, base::take(trimmed, 80).to_string())),
+            Err(why) => bad_lines.push((line_no, format!("{} ({why})", base::take(trimmed, 80)))),
         }
     }
     Graph::build(path, schema, project, records, duplicates, bad_lines)
@@ -840,5 +1161,46 @@ mod tests {
         assert_eq!(g.effective_stale_date(&g.records["mid-q"]), None);
         // Indirect ancestor `root-q` is 7 days behind (>= 7) -> stale
         assert_eq!(g.effective_stale_date(&g.records["root-q"]).as_deref(), Some("2026-11-17"));
+        assert_eq!(g.effective_stale(&g.records["leaf-q"]), Some(StaleReason::Direct("2026-11-17".into())));
+        assert_eq!(g.effective_stale(&g.records["root-q"]), Some(StaleReason::Ancestor("2026-11-17".into())));
+    }
+
+    #[test]
+    fn unicode_separators_and_malformed_nested_fields() {
+        let valid = concat!(
+            "{\"schema\": \"research-graph/v3\", \"project\": \"uni\"}\n",
+            "{\"kind\": \"Question\", \"id\": \"q1\", \"text\": \"Line\u{2028}sep\u{2029}next\u{0085}ok\", \"status\": \"open\", \"at\": \"2026-11-01\"}\n",
+        );
+        let g = parse(valid, "graph.jsonl");
+        assert!(g.bad_lines.is_empty());
+        assert!(g.ensure_clean().is_ok());
+        let serialized = g.to_jsonl();
+        assert_eq!(serialized.lines().count(), 2);
+        let g2 = parse(&serialized, "graph.jsonl");
+        assert!(g2.bad_lines.is_empty());
+        assert_eq!(g2.records["q1"].text, "Line\u{2028}sep\u{2029}next\u{0085}ok");
+
+        let broken = concat!(
+            "{\"schema\": \"research-graph/v3\", \"project\": \"bad\"}\n",
+            "{\"kind\": \"Question\", \"id\": \"q1\", \"text\": \"Root?\", \"status\": \"open\", \"at\": \"2026-11-01\"}\n",
+            "{\"kind\": \"Work\", \"id\": \"w1\", \"text\": \"Run.\", \"status\": \"planned\", \"at\": \"2026-11-01\", \"under\": \"q1\", \"outcomes\": [\"lost\"]}\n",
+        );
+        let gb = parse(broken, "graph.jsonl");
+        assert_eq!(gb.bad_lines.len(), 1);
+        assert!(gb.ensure_clean().is_err());
+    }
+
+    #[test]
+    fn direct_stale_returns_direct_date_not_child_date() {
+        let text = concat!(
+            "{\"schema\": \"research-graph/v3\", \"project\": \"direct\"}\n",
+            "{\"kind\": \"Question\", \"id\": \"parent\", \"text\": \"P?\", \"status\": \"open\", \"at\": \"2026-11-01\", \"positions\": [{\"at\": \"2026-11-01\", \"text\": \"P1\"}]}\n",
+            "{\"kind\": \"Question\", \"id\": \"child\", \"text\": \"C?\", \"status\": \"open\", \"at\": \"2026-11-01\", \"under\": \"parent\", \"positions\": [{\"at\": \"2026-11-01\", \"text\": \"C1\"}]}\n",
+            "{\"kind\": \"Work\", \"id\": \"wp\", \"text\": \"WP\", \"status\": \"done\", \"at\": \"2026-11-02\", \"under\": \"parent\", \"outcomes\": [{\"at\": \"2026-11-02\", \"text\": \"D2\"}]}\n",
+            "{\"kind\": \"Work\", \"id\": \"wc\", \"text\": \"WC\", \"status\": \"done\", \"at\": \"2026-11-03\", \"under\": \"child\", \"outcomes\": [{\"at\": \"2026-11-03\", \"text\": \"D3\"}]}\n",
+        );
+        let g = parse(text, "graph.jsonl");
+        assert_eq!(g.effective_stale(&g.records["parent"]), Some(StaleReason::Direct("2026-11-02".into())));
+        assert_eq!(g.effective_stale(&g.records["child"]), Some(StaleReason::Direct("2026-11-03".into())));
     }
 }

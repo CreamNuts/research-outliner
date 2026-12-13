@@ -31,7 +31,9 @@ Installing: `README.md`. Changelog: `CHANGELOG.md`.
   (`rgraph/src/conv.rs`). Hook input is parsed once per agent in `hooks.rs`; add an agent there
   and in `conv.rs`'s table, not with branches elsewhere.
 - Each conversation writes only its own session log under `.graph/sessions/`; writes to
-  `graph.jsonl` serialize via `flock` on `.graph/lock` and replace the file atomically.
+  `graph.jsonl` serialize via `flock` on `.graph/lock` and replace the file atomically (with
+  `.graph/applied.jsonl` recording two-phase WAL idempotency for `rgraph apply`; `rgraph mcp`
+  exposes an opt-in stdio JSON-RPC server over the same Rust engine).
 - The home may be read-only (T3 runs Antigravity's commands in a sandbox): the pointers under
   `~/.research-graph` only make finding fast, and a write there that fails is skipped. What must
   hold lives in the project; a caller with no pointer finds its log beside a graph under where it

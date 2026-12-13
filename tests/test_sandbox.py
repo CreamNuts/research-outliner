@@ -86,6 +86,36 @@ class HookTest(ReadOnlyHomeCase):
         self.assertEqual(len(self.log(key(thread=T))), written)
         self.assertEqual(list(self.elsewhere.iterdir()), [])
 
+    def test_readonly_home_prefers_newest_active_graph_and_ignores_off_or_write_only_logs(self):
+        # Create a second graph B under the same workspace
+        g_b = self.project / "subproj" / "graph.jsonl"
+        g_b.parent.mkdir(parents=True)
+        g_b.write_text(
+            '{"schema":"research-graph/v3","project":"proj-b"}\n'
+            '{"id":"b-root","kind":"Question","text":"B root?","status":"open","at":"2026-11-01"}\n',
+            encoding="utf-8",
+        )
+        # 1. Start on graph A, then explicitly switch to graph B under read-only HOME
+        r_a = self.rgraph("on", "--graph", self.graph, "data-q", session=G, agent="antigravity", thread=T)
+        self.assertEqual(r_a.returncode, 0, r_a.stderr)
+        import time
+        time.sleep(0.02)
+        r_b = self.rgraph("on", "--graph", str(g_b), "b-root", session=G, agent="antigravity", thread=T)
+        self.assertEqual(r_b.returncode, 0, r_b.stderr)
+
+        # Without `--graph`, caller must resolve to B (newest `on` timestamp), NOT A
+        w = json.loads(self.rgraph("where", "--json", session=G, agent="antigravity", thread=T).stdout)
+        self.assertEqual(w["graph"]["project"], "proj-b")
+        self.assertEqual([f["question"] for f in w["focus"]], ["b-root"])
+
+        # 2. Turning B off falls back to A (still `on`) rather than picking off B
+        self.assertEqual(self.rgraph("off", "--graph", str(g_b), session=G, agent="antigravity", thread=T).returncode, 0)
+        # Turn A off too -> both off => resolving without --graph must report ambiguity (not guess A)
+        self.assertEqual(self.rgraph("off", "--graph", self.graph, session=G, agent="antigravity", thread=T).returncode, 0)
+        r_amb = self.rgraph("outline", session=G, agent="antigravity", thread=T)
+        self.assertEqual(r_amb.returncode, 1)
+        self.assertIn("여러 개", r_amb.stderr)
+
 
 if __name__ == "__main__":
     unittest.main()

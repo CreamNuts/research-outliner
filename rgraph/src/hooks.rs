@@ -19,6 +19,8 @@ const PROMPT_LINES: usize = 6;
 const CHANGES_BUDGET: usize = 2400;
 const PULSE_BASE_TURNS: usize = 5;
 const PULSE_BASE_HOURS: f64 = 6.0;
+const AGY_SYNTAX_REFRESH_HOURS: f64 = 2.0;
+const AGY_SYNTAX_REFRESH_TURNS: usize = 15;
 const AGY_RULES_REFRESH_HOURS: f64 = 8.0;
 const AGY_AUTONOMOUS_MINS: f64 = 20.0;
 const AGY_NEW_TURN_MINS: f64 = 1.0;
@@ -195,31 +197,41 @@ fn changes(a: &Active, g: &Graph, cur_hash: Option<&str>) -> Vec<String> {
             }
         }
     }
-    if lines.len() > PROMPT_LINES {
-        let more = lines.len() - PROMPT_LINES;
-        lines.truncate(PROMPT_LINES);
-        lines.push(format!("- … {more}건 더 — rgraph show <id>"));
+    let total = lines.len();
+    if total == 0 {
+        return lines;
     }
-    // Enforce CHANGES_BUDGET so long record IDs or many peer updates can never blow HOOK_BUDGET.
-    let mut extra = 0usize;
-    while lines.len() > 1 && size(&lines.join("\n")) > CHANGES_BUDGET {
-        let popped = lines.pop().unwrap_or_default();
-        if !popped.starts_with("- … ") {
-            extra += 1;
+    let mut kept: Vec<String> = lines.into_iter().take(PROMPT_LINES).collect();
+    let footer_for = |shown: usize| -> Option<String> {
+        let omitted = total.saturating_sub(shown);
+        (omitted > 0).then(|| format!("- … {omitted}건 더 — rgraph show <id>"))
+    };
+    let rendered_bytes = |items: &[String]| -> usize {
+        let body: usize = items.iter().map(|s| size(s)).sum::<usize>() + items.len().saturating_sub(1);
+        match footer_for(items.len()) {
+            Some(f) => if items.is_empty() { size(&f) } else { body + 1 + size(&f) },
+            None => body,
+        }
+    };
+    while kept.len() > 1 && rendered_bytes(&kept) > CHANGES_BUDGET {
+        kept.pop();
+    }
+    if let Some(note) = footer_for(kept.len()) {
+        if kept.is_empty() || rendered_bytes(&kept) <= CHANGES_BUDGET {
+            kept.push(note);
+        } else if kept.len() == 1 && size(&note) <= CHANGES_BUDGET {
+            // Even 1 ultra-long line + footer exceeds budget: keep the accurate summary count.
+            kept.clear();
+            kept.push(footer_for(0).unwrap());
         }
     }
-    if extra > 0 {
-        let note = format!("- … {extra}건 더 — rgraph show <id>");
-        if size(&lines.join("\n")) + size(&note) + 1 <= CHANGES_BUDGET {
-            lines.push(note);
-        }
-    }
-    lines
+    kept
 }
 
-/// Write-gap reminder pulse (with exponential backoff) and periodic compact-rules + focus refresh
-/// for Antigravity (which has no `SessionStart(compact)` event). Never fires on newcomer or mode-off turns.
-fn maybe_pulse(a: &Active, g: &Graph, agent: Agent, rgraph: &str, max_budget: usize) -> Option<(String, bool)> {
+/// Write-gap reminder pulse (with exponential backoff), lightweight Antigravity CLI syntax refresh
+/// (every ~2h or 15 turns, preventing post-compaction flag amnesia without 9 KB map spam), and
+/// periodic full rules+map refresh (every 8h). Never fires on newcomer or mode-off turns.
+fn maybe_pulse(a: &Active, g: &Graph, agent: Agent, rgraph: &str, max_budget: usize) -> Option<(String, bool, bool)> {
     let gap = a.session.write_gap();
     let seen_since_write = gap.seen_since_write + 1;
     let seen_since_nudge = gap.seen_since_nudge + 1;
@@ -233,8 +245,13 @@ fn maybe_pulse(a: &Active, g: &Graph, agent: Agent, rgraph: &str, max_budget: us
         let hrs = base::minutes_since(gap.last_rules_t) / 60.0;
         hrs.is_finite() && hrs >= AGY_RULES_REFRESH_HOURS
     };
+    let agy_syntax_due = agent == Agent::Antigravity && !agy_rules_due && {
+        let hrs = base::minutes_since(gap.last_syntax_t) / 60.0;
+        (hrs.is_finite() && hrs >= AGY_SYNTAX_REFRESH_HOURS)
+            || gap.seen_since_syntax + 1 >= AGY_SYNTAX_REFRESH_TURNS
+    };
 
-    if !turn_due && !hour_due && !agy_rules_due {
+    if !turn_due && !hour_due && !agy_rules_due && !agy_syntax_due {
         return None;
     }
 
@@ -293,14 +310,25 @@ fn maybe_pulse(a: &Active, g: &Graph, agent: Agent, rgraph: &str, max_budget: us
         } else {
             rules_only
         };
-        return Some((format!("{header}\n\n{body}"), true));
+        return Some((format!("{header}\n\n{body}"), true, false));
+    }
+
+    if agy_syntax_due {
+        let msg = format!(
+            "연구 CLI 문법 리마인드 ({focus_label}, 대화 {}): `CLI={rgraph}` (그래프 `{}`){status_line}\n\
+             - 읽기: `CLI brief [질문]` · `CLI find <키워드>` · `CLI scope <질문>` · `CLI show <id>`\n\
+             - 쓰기(`&&` 연결): `CLI add <question|claim|work|decision> <id> --title \"…\" --text \"…\" --under <질문>` · `CLI outcome <work> \"…\" [--supports C] [--done]` · `CLI position <질문> \"…\"` (또는 `--hold`) · `CLI set <id> [--status S] [--supported-by W]` · 일괄 `CLI apply --schema`",
+            a.session.key.short(),
+            a.graph
+        );
+        return Some((msg, false, true));
     }
 
     let msg = format!(
-        "연구 모드 켜짐 ({focus_label}, 대화 {}): 마지막 그래프 기록 이후 {seen_since_write}턴{hrs_str} 경과.{status_line}\n새 실험·결과·판단·결정이 생겼으면 {rgraph} CLI(`add work` · `outcome` · `position` · `add decision`)로 기록하고, 단순 탐색·질문이면 무시하세요 (전체 규칙: {rgraph} rules).",
+        "연구 모드 켜짐 ({focus_label}, 대화 {}): 마지막 그래프 기록 이후 {seen_since_write}턴{hrs_str} 경과.{status_line}\n새 실험·결과·판단·결정이 생겼으면 {rgraph} CLI(`add work` · `outcome` · `position` · `add decision` · `apply`)로 기록하고, 단순 탐색·질문이면 무시하세요 (전체 규칙: {rgraph} rules).",
         a.session.key.short()
     );
-    Some((msg, false))
+    Some((msg, false, false))
 }
 
 fn prompt(h: &Hook, input: Option<&str>, invocation_num: Option<u64>, rgraph: &str) -> Result<Option<String>> {
@@ -332,16 +360,16 @@ fn prompt(h: &Hook, input: Option<&str>, invocation_num: Option<u64>, rgraph: &s
     let changes_bytes = changes_block.as_deref().map_or(0, size);
 
     let mut parts = Vec::new();
-    let mut nudge_rules: Option<bool> = None;
+    let mut nudge_flags: Option<(bool, bool)> = None;
     if a.newcomer {
         let mode_budget = HOOK_BUDGET.saturating_sub(changes_bytes + if changes_bytes > 0 { 2 } else { 0 });
         parts.push(mode_with_budget(&a, &g, rgraph, mode_budget));
     } else {
         let pulse_budget = HOOK_BUDGET.saturating_sub(changes_bytes + if changes_bytes > 0 { 2 } else { 0 });
-        if let Some((pulse_msg, is_rules)) = maybe_pulse(&a, &g, h.agent, rgraph, pulse_budget) {
+        if let Some((pulse_msg, is_rules, is_syntax)) = maybe_pulse(&a, &g, h.agent, rgraph, pulse_budget) {
             if size(&pulse_msg) + changes_bytes + if changes_bytes > 0 { 2 } else { 0 } <= HOOK_BUDGET {
                 parts.push(pulse_msg);
-                nudge_rules = Some(is_rules);
+                nudge_flags = Some((is_rules, is_syntax));
             }
         }
     }
@@ -352,8 +380,8 @@ fn prompt(h: &Hook, input: Option<&str>, invocation_num: Option<u64>, rgraph: &s
         }
     }
     sessions::append(&a.graph, &a.session.key, New::Seen { input: hash.as_deref(), hash: cur_hash.as_deref() })?;
-    if let Some(is_rules) = nudge_rules {
-        let _ = sessions::append(&a.graph, &a.session.key, New::Nudge { rules: is_rules });
+    if let Some((is_rules, is_syntax)) = nudge_flags {
+        let _ = sessions::append(&a.graph, &a.session.key, New::Nudge { rules: is_rules, syntax: is_syntax });
     }
     let joined = (!parts.is_empty()).then(|| parts.join("\n\n"));
     Ok(joined.map(|t| {

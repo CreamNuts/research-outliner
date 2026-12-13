@@ -192,6 +192,24 @@ class ThreadTest(AgentCase):
         woke2 = self.injected(call(1))
         self.assertIn(f"다른 대화 {short(other)}가 `use-stations`", woke2)
 
+    def test_antigravity_lightweight_syntax_refresh_separate_from_8h_rules_refresh(self):
+        # At 2.5h elapsed (< 8h): fires lightweight ~450 B CLI syntax reminder (`syntax: true`, `rules: false`)
+        k = self.turn_on(G, "data-q", agent="antigravity", thread=T, minutes_ago=150)
+        r1 = self.hook("prompt", self.agy(G, "PreInvocation", lastUserInput="계속 진행", invocationNum=1),
+                       agent="antigravity", thread=T)
+        txt = self.injected(r1)
+        self.assertIn("연구 CLI 문법 리마인드", txt)
+        self.assertIn("apply --schema", txt)
+        self.assertLess(len(txt.encode("utf-8")), 1000)
+        last = self.log(k)[-1]
+        self.assertEqual(last["e"], "nudge")
+        self.assertFalse(last["rules"])
+        self.assertTrue(last["syntax"])
+        # Immediate next prompt stays silent (clock reset for syntax refresh)
+        r2 = self.hook("prompt", self.agy(G, "PreInvocation", lastUserInput="다음 질문", invocationNum=1),
+                       agent="antigravity", thread=T)
+        self.assertEqual(json.loads(r2.stdout), {})
+
 
 class ShapeTest(AgentCase):
     def test_codex_is_told_from_claude_by_its_input(self):

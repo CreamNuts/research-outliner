@@ -47,9 +47,15 @@ pub fn session_focus(g: &Graph, s: &Session) -> Focus {
     for e in &s.events {
         match e.e.as_str() {
             "write" => {
-                for id in e.ids.iter().filter(|i| !i.is_empty()) {
-                    if let Some(h) = g.get(id).and_then(|r| g.home(&r.id)) {
+                if let Some(p) = e.primary.as_deref().filter(|s| !s.is_empty()) {
+                    if let Some(h) = g.get(p).and_then(|r| g.home(&r.id)) {
                         all_homes.insert(h.to_string());
+                    }
+                } else {
+                    for id in e.ids.iter().filter(|i| !i.is_empty()) {
+                        if let Some(h) = g.get(id).and_then(|r| g.home(&r.id)) {
+                            all_homes.insert(h.to_string());
+                        }
                     }
                 }
             }
@@ -70,7 +76,12 @@ pub fn session_focus(g: &Graph, s: &Session) -> Focus {
     for e in s.events.iter().rev() {
         match e.e.as_str() {
             "write" => {
-                for id in e.ids.iter().rev().filter(|i| !i.is_empty()) {
+                let target_ids: Vec<&str> = match e.primary.as_deref().filter(|s| !s.is_empty()) {
+                    Some(p) => vec![p],
+                    // Forward order so legacy multi-ID `[primary, linked_work]` logs put primary first.
+                    None => e.ids.iter().map(String::as_str).filter(|i| !i.is_empty()).collect(),
+                };
+                for id in target_ids {
                     let Some(r) = g.get(id) else { continue };
                     let Some(h) = g.home(&r.id) else { continue };
                     if is_ancestor_rollup_write(g, r, h, &all_homes) {
@@ -150,16 +161,24 @@ fn select_active_works<'a>(
 ) -> Vec<&'a Record> {
     let mut list: Vec<&Record> = iter.collect();
     list.sort_by(|a, b| {
-        (written.contains(b.id.as_str()), b.latest_date(), b.line)
-            .cmp(&(written.contains(a.id.as_str()), a.latest_date(), a.line))
+        (written.contains(b.id.as_str()), b.latest_date(), b.latest_ts(), b.line)
+            .cmp(&(written.contains(a.id.as_str()), a.latest_date(), a.latest_ts(), a.line))
     });
     list.truncate(cap);
-    list.sort_by(|a, b| (a.at.as_str(), a.line).cmp(&(b.at.as_str(), b.line)));
+    list.sort_by(|a, b| (a.at.as_str(), a.ts.as_deref().unwrap_or(""), a.line).cmp(&(b.at.as_str(), b.ts.as_deref().unwrap_or(""), b.line)));
     list
 }
 
 fn q_brief(g: &Graph, q: &Record) -> Value {
-    let pos = q.position().map(|p| json!({"at": p.at, "text": cut(&p.text, 140)}));
+    let pos = q.position().map(|p| {
+        let mut pm = Map::new();
+        pm.insert("at".into(), json!(p.at));
+        if let Some(ra) = p.reviewed_at.as_deref() {
+            pm.insert("reviewed_at".into(), json!(ra));
+        }
+        pm.insert("text".into(), json!(cut(&p.text, 140)));
+        Value::Object(pm)
+    });
     json!({
         "id": q.id,
         "title": q.title,
@@ -211,6 +230,9 @@ fn outcome_brief(o: &Outcome) -> Value {
         .map(|s| json!({"dir": s.dir, "path": s.path, "caption": cut(&s.caption, 80)}))
         .collect();
     let mut m = Map::new();
+    if let Some(oid) = o.id.as_deref().filter(|s| !s.is_empty()) {
+        m.insert("id".into(), json!(oid));
+    }
     m.insert("at".into(), json!(o.at));
     m.insert("text".into(), json!(cut(&o.text, 160)));
     if !bears.is_empty() {
@@ -276,7 +298,7 @@ fn milestone_brief(
         .map(|o| fmt(&o.text))
         .or_else(|| r.need.as_deref().filter(|s| !s.is_empty()).map(fmt))
         .unwrap_or_else(|| fmt(&r.text));
-    let same_focus = primary_focus.is_some() && r.under.as_deref() == primary_focus;
+    let same_focus = primary_focus.is_some() && g.home(&r.id) == primary_focus;
 
     let mut m = Map::new();
     m.insert("id".into(), json!(r.id));
@@ -310,7 +332,7 @@ fn claim_brief(
     primary_focus: Option<&str>,
 ) -> Value {
     let (sup, wk) = g.supports_weakens(&c.id);
-    let same_focus = compact && primary_focus.is_some() && c.under.as_deref() == primary_focus;
+    let same_focus = compact && primary_focus.is_some() && g.home(&c.id) == primary_focus;
     let mut m = Map::new();
     m.insert("id".into(), json!(c.id));
     m.insert("title".into(), json!(c.title));
@@ -331,6 +353,7 @@ fn claim_brief(
 }
 
 fn refuted_claim_brief(
+    g: &Graph,
     c: &Record,
     written: &HashSet<&str>,
     compact: bool,
@@ -341,7 +364,7 @@ fn refuted_claim_brief(
     m.insert("title".into(), json!(c.title));
     m.insert("text".into(), json!(cut(&c.text, if compact { 100 } else { 140 })));
     m.insert("at".into(), json!(c.at));
-    if !compact || c.under.as_deref() != primary_focus {
+    if !compact || g.home(&c.id) != primary_focus {
         m.insert("under".into(), json!(c.under));
     }
     if written.contains(c.id.as_str()) {
@@ -362,7 +385,7 @@ fn decision_brief(d: &Record) -> Value {
     })
 }
 
-fn made_decision_brief(d: &Record, compact: bool, primary_focus: Option<&str>) -> Value {
+fn made_decision_brief(g: &Graph, d: &Record, compact: bool, primary_focus: Option<&str>) -> Value {
     let limit = if compact { 90 } else { 140 };
     let mut m = Map::new();
     m.insert("id".into(), json!(d.id));
@@ -374,7 +397,7 @@ fn made_decision_brief(d: &Record, compact: bool, primary_focus: Option<&str>) -
         m.insert("why".into(), json!(cut(why, limit)));
     }
     m.insert("at".into(), json!(d.at));
-    if !compact || d.under.as_deref() != primary_focus {
+    if !compact || g.home(&d.id) != primary_focus {
         m.insert("under".into(), json!(d.under));
     }
     Value::Object(m)
@@ -382,8 +405,8 @@ fn made_decision_brief(d: &Record, compact: bool, primary_focus: Option<&str>) -
 
 fn sort_questions_open_recent<'a>(list: &mut Vec<&'a Record>) {
     list.sort_by(|a, b| {
-        (a.status != "open", std::cmp::Reverse(a.latest_date()), a.line)
-            .cmp(&(b.status != "open", std::cmp::Reverse(b.latest_date()), b.line))
+        (a.status != "open", std::cmp::Reverse(a.latest_date()), std::cmp::Reverse(a.latest_ts()), a.line)
+            .cmp(&(b.status != "open", std::cmp::Reverse(b.latest_date()), std::cmp::Reverse(b.latest_ts()), b.line))
     });
 }
 
@@ -476,7 +499,7 @@ fn branch_detail(
         .copied()
         .filter(|r| r.kind == "Work" && r.status == "done" && !r.outcomes.is_empty())
         .collect();
-    recent_done.sort_by(|a, b| (b.latest_date(), b.line).cmp(&(a.latest_date(), a.line)));
+    recent_done.sort_by(|a, b| (b.latest_date(), b.latest_ts(), b.line).cmp(&(a.latest_date(), a.latest_ts(), a.line)));
     recent_done.truncate(done_cap);
     recent_done.reverse();
     let recent_done: Vec<Value> = recent_done
@@ -491,11 +514,12 @@ fn branch_detail(
         .map(|c| claim_brief(g, c, written, compact, Some(qid)))
         .collect();
 
-    let pending_recs: Vec<&Record> = rs
+    let mut pending_recs: Vec<&Record> = rs
         .iter()
         .copied()
         .filter(|r| r.kind == "Decision" && r.status == "pending")
         .collect();
+    pending_recs.sort_by(|a, b| (b.latest_date(), b.latest_ts(), b.line).cmp(&(a.latest_date(), a.latest_ts(), a.line)));
     let pending_total = pending_recs.len();
     let pending_omitted = pending_total.saturating_sub(PENDING_CAP);
     let pending_ids: HashSet<String> = pending_recs.iter().take(PENDING_CAP).map(|d| d.id.clone()).collect();
@@ -542,7 +566,7 @@ fn scope_filter(g: &Graph, primary_focus: Option<&str>) -> (&'static str, Option
 
 fn record_in_scope(g: &Graph, r: &Record, allowed: &Option<HashSet<String>>) -> bool {
     match allowed {
-        Some(set) => r.under.as_deref().is_some_and(|u| set.contains(u)),
+        Some(set) => g.home(&r.id).is_some_and(|h| set.contains(h)),
         None => in_open_branch(g, r),
     }
 }
@@ -563,7 +587,7 @@ fn build_milestones(
         .values()
         .filter(|r| r.kind == "Work" && r.status == "done" && record_in_scope(g, r, &allowed))
         .collect();
-    done.sort_by(|a, b| (b.latest_date(), b.line).cmp(&(a.latest_date(), a.line)));
+    done.sort_by(|a, b| (b.latest_date(), b.latest_ts(), b.line).cmp(&(a.latest_date(), a.latest_ts(), a.line)));
     done.truncate(done_cap);
     done.reverse();
 
@@ -611,12 +635,13 @@ fn build_key_claims(
         })
         .map(|c| {
             let (s, w) = g.supports_weakens(&c.id);
-            let direct = primary_focus.is_some_and(|p| c.under.as_deref() == Some(p));
+            let direct = primary_focus.is_some_and(|p| g.home(&c.id) == Some(p));
             (c, direct, s, w)
         })
         .collect();
     cs.sort_by(|a, b| {
-        (b.1, b.0.latest_date(), b.2 + b.3, b.0.line).cmp(&(a.1, a.0.latest_date(), a.2 + a.3, a.0.line))
+        (b.1, b.0.latest_date(), b.0.latest_ts(), b.2 + b.3, b.0.line)
+            .cmp(&(a.1, a.0.latest_date(), a.0.latest_ts(), a.2 + a.3, a.0.line))
     });
     cs.into_iter()
         .take(cap)
@@ -640,12 +665,12 @@ fn build_refuted_claims(
                 && !g.replaced_by.contains_key(&r.id)
                 && record_in_scope(g, r, &allowed)
         })
-        .map(|c| (c, primary_focus.is_some_and(|p| c.under.as_deref() == Some(p))))
+        .map(|c| (c, primary_focus.is_some_and(|p| g.home(&c.id) == Some(p))))
         .collect();
-    cs.sort_by(|a, b| (b.1, b.0.latest_date(), b.0.line).cmp(&(a.1, a.0.latest_date(), a.0.line)));
+    cs.sort_by(|a, b| (b.1, b.0.latest_date(), b.0.latest_ts(), b.0.line).cmp(&(a.1, a.0.latest_date(), a.0.latest_ts(), a.0.line)));
     cs.into_iter()
         .take(REFUTED_CLAIMS_CAP)
-        .map(|(c, _)| refuted_claim_brief(c, written, compact, primary_focus))
+        .map(|(c, _)| refuted_claim_brief(g, c, written, compact, primary_focus))
         .collect()
 }
 
@@ -655,12 +680,12 @@ fn build_recent_decisions(g: &Graph, primary_focus: Option<&str>, compact: bool)
         .records
         .values()
         .filter(|r| r.kind == "Decision" && r.status == "made" && record_in_scope(g, r, &allowed))
-        .map(|d| (d, primary_focus.is_some_and(|p| d.under.as_deref() == Some(p))))
+        .map(|d| (d, primary_focus.is_some_and(|p| g.home(&d.id) == Some(p))))
         .collect();
-    ds.sort_by(|a, b| (b.1, b.0.latest_date(), b.0.line).cmp(&(a.1, a.0.latest_date(), a.0.line)));
+    ds.sort_by(|a, b| (b.1, b.0.latest_date(), b.0.latest_ts(), b.0.line).cmp(&(a.1, a.0.latest_date(), a.0.latest_ts(), a.0.line)));
     ds.into_iter()
         .take(RECENT_DECISIONS_CAP)
-        .map(|(d, _)| made_decision_brief(d, compact, primary_focus))
+        .map(|(d, _)| made_decision_brief(g, d, compact, primary_focus))
         .collect()
 }
 
@@ -697,6 +722,7 @@ struct TrimContext {
     focus_children_total: usize,
     focus_pending_total: usize,
     focus_path_total: usize,
+    project_pending_total: usize,
     root_children_totals: HashMap<String, usize>,
     has_focus: bool,
     compact: bool,
@@ -729,6 +755,11 @@ fn sync_omitted_counts(root: &mut Value, ctx: &TrimContext) {
         }
         if let Some(n) = f0.get("path").and_then(Value::as_array).map(Vec::len) {
             set_omitted_count(f0, "path_omitted", ctx.focus_path_total, n);
+        }
+    }
+    if let Some(obj) = root.as_object_mut() {
+        if let Some(n) = obj.get("project_pending").and_then(Value::as_array).map(Vec::len) {
+            set_omitted_count(obj, "project_pending_omitted", ctx.project_pending_total, n);
         }
     }
     if let Some(roots) = root.get_mut("roots").and_then(Value::as_array_mut) {
@@ -956,6 +987,11 @@ fn trim_secondary_map(root: &mut Value, ctx: &TrimContext) -> bool {
     if pop_focus0(root, "children", 0) {
         return true;
     }
+    if let Some(obj) = root.as_object_mut() {
+        if let Some(n) = obj.get("project_pending").and_then(Value::as_array).map(Vec::len) {
+            set_omitted_count(obj, "project_pending_omitted", ctx.project_pending_total, n);
+        }
+    }
     if let Some(roots) = root.get_mut("roots").and_then(Value::as_array_mut) {
         if roots.len() > 8 {
             roots.truncate(1 + (roots.len() - 1) / 2);
@@ -972,6 +1008,9 @@ fn trim_secondary_map(root: &mut Value, ctx: &TrimContext) -> bool {
             kids.pop();
             return true;
         }
+    }
+    if pop_top(root, "frontier", 1, false) {
+        return true;
     }
     pop_top(root, "project_pending", if ctx.has_focus { 0 } else { 2 }, false)
 }
@@ -1095,8 +1134,8 @@ fn trim_emergency(g: &Graph, root: &mut Value, ctx: &TrimContext, omitted: &mut 
             return true;
         }
     }
-    for field in ["session_written_ids", "key_claims", "wrap", "project_pending", "other_sessions"] {
-        if pop_top(root, field, 0, false) {
+    for field in ["session_written_ids", "key_claims", "wrap", "project_pending", "other_sessions", "frontier"] {
+        if pop_top(root, field, 0, field == "frontier") {
             return true;
         }
     }
@@ -1390,7 +1429,7 @@ pub fn build_opts(g: &Graph, current: Option<&Session>, compact: bool) -> Value 
     let refuted_claims = build_refuted_claims(g, primary, &written_set, compact);
     let recent_decisions = build_recent_decisions(g, primary, compact);
     let project_pending_cap = if compact && has_focus { 4 } else { PENDING_CAP };
-    let project_pending: Vec<Value> = g
+    let mut project_pending_recs: Vec<&Record> = g
         .records
         .values()
         .filter(|r| {
@@ -1399,9 +1438,52 @@ pub fn build_opts(g: &Graph, current: Option<&Session>, compact: bool) -> Value 
                 && in_open_branch(g, r)
                 && !(compact && has_focus && focus_pending_ids.contains(&r.id))
         })
+        .collect();
+    project_pending_recs.sort_by(|a, b| (b.latest_date(), b.latest_ts(), b.line).cmp(&(a.latest_date(), a.latest_ts(), a.line)));
+    let project_pending_total = project_pending_recs.len();
+    let project_pending_omitted = project_pending_total.saturating_sub(project_pending_cap);
+    let project_pending: Vec<Value> = project_pending_recs
+        .into_iter()
         .take(project_pending_cap)
         .map(decision_brief)
         .collect();
+
+    // When this conversation has no explicit session focus (`focus: []`), surface the active open
+    // project frontier separately so read-only / sessionless callers still see live leaf branches
+    // without breaking the semantic guarantee that `focus` belongs to this conversation.
+    let frontier: Vec<Value> = if !has_focus {
+        let cap = if compact { 1 } else { 2 };
+        crate::text::frontier_questions(g)
+            .into_iter()
+            .filter(|q| g.under(&q.id).iter().any(|c| c.kind != "Question"))
+            .take(cap)
+            .map(|q| {
+                let anc: Vec<Value> = g.ancestors(&q.id).into_iter().map(|a| q_stub(g, a, None)).collect();
+                let rs = g.under(&q.id);
+                let running_n = rs.iter().filter(|r| r.kind == "Work" && r.status == "running").count();
+                let planned_n = rs.iter().filter(|r| r.kind == "Work" && r.status == "planned").count();
+                let pending_n = rs.iter().filter(|r| r.kind == "Decision" && r.status == "pending").count();
+                let unreviewed_n = g.unreviewed_direct_outcomes(q).len();
+                let mut fm = Map::new();
+                fm.insert("question".into(), json!(q.id));
+                fm.insert("title".into(), json!(q.title));
+                fm.insert("status".into(), json!(q.status));
+                fm.insert("path".into(), Value::Array(anc));
+                fm.insert(
+                    "position".into(),
+                    json!(q.position().map(|p| json!({"at": p.effective_at(), "text": first_sentence(&p.text, 120)}))),
+                );
+                fm.insert("stale".into(), json!(g.effective_stale_date(q)));
+                if unreviewed_n > 0 {
+                    fm.insert("unreviewed_outcomes".into(), json!(unreviewed_n));
+                }
+                fm.insert("counts".into(), json!({"running": running_n, "planned": planned_n, "pending": pending_n}));
+                Value::Object(fm)
+            })
+            .collect()
+    } else {
+        Vec::new()
+    };
 
     let mut m = Map::new();
     m.insert(
@@ -1434,6 +1516,12 @@ pub fn build_opts(g: &Graph, current: Option<&Session>, compact: bool) -> Value 
         m.insert("recent_decisions".into(), Value::Array(recent_decisions));
     }
     m.insert("project_pending".into(), Value::Array(project_pending));
+    if project_pending_omitted > 0 {
+        m.insert("project_pending_omitted".into(), json!(project_pending_omitted));
+    }
+    if !frontier.is_empty() {
+        m.insert("frontier".into(), Value::Array(frontier));
+    }
     m.insert("other_sessions".into(), Value::Array(other_sessions));
     if !compact {
         m.insert("session_written_ids".into(), json!(all_written_ids));
@@ -1449,6 +1537,7 @@ pub fn build_opts(g: &Graph, current: Option<&Session>, compact: bool) -> Value 
         focus_children_total,
         focus_pending_total,
         focus_path_total,
+        project_pending_total,
         root_children_totals,
         has_focus,
         compact,
@@ -1491,6 +1580,16 @@ pub fn render_text(g: &Graph, current: Option<&Session>) -> String {
                 let stale = if g.effective_stale_date(c).is_some() { " [낡음]" } else { "" };
                 out.push(format!("  - {} [{}]{stale} {cp}", label(c), c.status));
             }
+        }
+        if let Some(top) = crate::text::frontier_questions(g)
+            .into_iter()
+            .find(|q| g.under(&q.id).iter().any(|c| c.kind != "Question"))
+        {
+            let crumbs: Vec<String> = g.ancestors(&top.id).iter().map(|q| label(q)).collect();
+            let pos = top
+                .position()
+                .map_or_else(|| "입장 없음".to_string(), |p| format!("{} {}", p.effective_at(), first_sentence(&p.text, 90)));
+            out.push(format!("\n활성 최전선(프로젝트 기준): {} — {pos}", crumbs.join(" › ")));
         }
     } else {
         for qid in active_ids.iter().take(FOCUS_DETAIL_CAP) {
