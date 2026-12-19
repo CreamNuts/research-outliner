@@ -210,6 +210,61 @@ class ThreadTest(AgentCase):
                        agent="antigravity", thread=T)
         self.assertEqual(json.loads(r2.stdout), {})
 
+    def test_antigravity_syntax_refreshes_never_starve_write_gap_pulse(self):
+        # Regression: repeated 2h / 15-turn syntax refreshes must not reset the write-gap clock
+        # or push backoff to 20t/24h where 15t/2h syntax refreshes starve write-gap forever.
+        from util import now
+        k = self.turn_on(G, "data-q", agent="antigravity", thread=T, minutes_ago=400)
+        # Add a running Work with 0 outcomes written by this session so status_line names its ID.
+        r_add = self.rgraph("add", "work", "pending-sensor-run", "--title", "북부 관측 보강",
+                            "--text", "북부 지점 측정값을 보강한다.", "--under", "data-q",
+                            "--status", "running", session=G, agent="antigravity", thread=T)
+        self.assertEqual(r_add.returncode, 0, r_add.stderr)
+
+        # Simulate write at T-390m (~6.5h ago) followed by two legacy v0.0.6 2h syntax refreshes
+        # at T-260m and T-130m (each lacking `gap` field) and two `seen` turns.
+        p = self.log_file(k)
+        rows = [json.loads(l) for l in p.read_text(encoding="utf-8").splitlines() if l.strip()]
+        rows[-1]["t"] = now(390)
+        rows.extend([
+            {"t": now(260), "e": "seen", "input": "aaaa00000001"},
+            {"t": now(260), "e": "nudge", "rules": False, "syntax": True},
+            {"t": now(130), "e": "seen", "input": "aaaa00000002"},
+            {"t": now(130), "e": "nudge", "rules": False, "syntax": True},
+        ])
+        p.write_text("\n".join(json.dumps(x, ensure_ascii=False) for x in rows) + "\n", encoding="utf-8")
+
+        # Next turn is >2h since last syntax AND >6h since last write: BOTH fire together with
+        # the recording action prompt, stuck Work ID preview, and `gap: true`.
+        r_comb = self.hook("prompt", self.agy(G, "PreInvocation", lastUserInput="결과 정리", invocationNum=1),
+                           agent="antigravity", thread=T)
+        txt = self.injected(r_comb)
+        self.assertIn("연구 모드 켜짐 · CLI 문법 리마인드", txt)
+        self.assertIn("마지막 그래프 기록 이후 3턴·약 6시간 경과", txt)
+        self.assertIn("새 실험·결과·판단·결정이 생겼으면", txt)
+        self.assertIn("진행 중 작업(결과 없음) 1건 (`pending-sensor-run`)", txt)
+        self.assertLessEqual(len(txt.encode("utf-8")), 9000)
+        last = self.log(k)[-1]
+        self.assertEqual((last["e"], last["rules"], last["syntax"], last["gap"]), ("nudge", False, True, True))
+
+        # At max backoff (`shift == 2` -> 20 turns), turn +15 fires passive syntax refresh (`gap`
+        # omitted/false) without resetting `seen_since_nudge`, so turn +20 STILL fires write-gap!
+        rows2 = [json.loads(l) for l in p.read_text(encoding="utf-8").splitlines() if l.strip()]
+        rows2.append({"t": now(1), "e": "nudge", "rules": False})  # second real write-gap nudge -> shift=2
+        p.write_text("\n".join(json.dumps(x, ensure_ascii=False) for x in rows2) + "\n", encoding="utf-8")
+        fired = {}
+        for turn in range(1, 21):
+            r = self.hook("prompt", self.agy(G, "PreInvocation", lastUserInput=f"auto-step-{turn}", invocationNum=1),
+                          agent="antigravity", thread=T)
+            if json.loads(r.stdout):
+                fired[turn] = self.injected(r)
+        self.assertIn(15, fired)
+        self.assertIn("연구 CLI 문법 리마인드", fired[15])
+        self.assertNotIn("새 실험·결과·판단·결정이 생겼으면", fired[15])
+        self.assertIn(20, fired)
+        self.assertIn("연구 모드 켜짐 (", fired[20])
+        self.assertIn("새 실험·결과·판단·결정이 생겼으면", fired[20])
+
 
 class ShapeTest(AgentCase):
     def test_codex_is_told_from_claude_by_its_input(self):

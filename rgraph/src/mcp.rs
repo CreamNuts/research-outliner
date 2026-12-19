@@ -174,6 +174,7 @@ fn tools_list() -> Value {
                         "since": { "type": "string", "description": "YYYY-MM-DD 이후" },
                         "until": { "type": "string", "description": "YYYY-MM-DD 이전" },
                         "limit": { "type": "integer", "minimum": 1, "maximum": 200, "default": 20 },
+                        "offset": { "type": "integer", "minimum": 0, "default": 0, "description": "건너뛸 결과 수 (다음 페이지는 JSON의 next_offset)" },
                         "json": { "type": "boolean", "description": "true면 구조화 JSON 문자열 반환" }
                     }
                 }
@@ -249,7 +250,7 @@ fn call_brief(args: &Map<String, Value>) -> Result<String> {
 fn call_find(args: &Map<String, Value>) -> Result<String> {
     reject_unknown_keys(
         args,
-        &["graph", "project_dir", "query", "kind", "status", "under", "ref", "since", "until", "limit", "json"],
+        &["graph", "project_dir", "query", "kind", "status", "under", "ref", "since", "until", "limit", "offset", "json"],
         "rgraph_find",
     )?;
     let graph_path = resolve_mcp_graph(args)?;
@@ -265,6 +266,14 @@ fn call_find(args: &Map<String, Value>) -> Result<String> {
         }
         Some(_) => return Err(Error::cli("`limit`은 정수여야 합니다")),
     };
+    let offset = match args.get("offset") {
+        None => 0,
+        Some(Value::Number(n)) => n
+            .as_u64()
+            .and_then(|v| usize::try_from(v).ok())
+            .ok_or_else(|| Error::cli("`offset`은 0 이상의 정수여야 합니다"))?,
+        Some(_) => return Err(Error::cli("`offset`은 0 이상의 정수여야 합니다")),
+    };
     let as_json = opt_bool_strict(args, "json")?;
     let opts = FindOpts {
         query: opt_str_strict(args, "query")?.unwrap_or_default(),
@@ -275,6 +284,7 @@ fn call_find(args: &Map<String, Value>) -> Result<String> {
         since: opt_str_strict(args, "since")?,
         until: opt_str_strict(args, "until")?,
         limit,
+        offset,
     };
     let res = find::query(&g, &opts)?;
     if as_json {

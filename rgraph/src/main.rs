@@ -16,7 +16,7 @@ mod survey;
 mod text;
 mod where_cmd;
 
-use apply::{append_detail_line, clean_id, parse_replace, parse_show, push_refs, push_unique, push_unique_bears};
+use apply::{append_detail_line, clean_id, parse_replace, parse_show, push_refs, push_shows, push_unique, push_unique_bears};
 use base::{Error, Result};
 use conv::{Agent, Caller};
 use graph::{load, Bear, Dated, Outcome, Record, SCHEMA};
@@ -48,11 +48,11 @@ positional arguments:
     show                기록 상세 (기본 긴 본문·이전 이력 접음, --full로 전부)
     where               현재 대화의 프로젝트 내 위치·목적·접점 (--json [--compact])
     brief               읽기 전용 판단 브리핑 (질문 생략 시 지도·최전선·현황, 질문 지정 시 입장·근거·기각·expect)
-    find                키워드·종류·상태·분기·ref·기간으로 그래프 검색 (--json)
+    find                키워드·종류·상태·분기·ref·기간으로 그래프 검색 (--offset 페이지, --json)
     add                 새 기록 추가 (question|claim|work|decision)
     outcome             Work에 결과 추가 또는 기존 항목 수정 (--amend <번호|oN>)
-    position            Question에 현재 입장 추가 또는 기존 입장 유지 확인 (--hold)
-    set                 기존 기록의 필드/상태 갱신 (--append-detail로 detail 누적)
+    position            Question에 현재 입장 추가, 유지 확인(--hold) 또는 문장 제자리 수정(--amend)
+    set                 기존 기록의 필드/상태 갱신 (--append-detail로 detail 누적, --rm-ref로 ref 삭제)
     apply               여러 기록 변경을 단일 lock으로 원자적 일괄 적용 (JSON stdin/파일, --schema)
     check               규칙 위반 및 권고 검사 (--all로 묶인 권고 전부 표시)
     splice              JSONL 기록 조각을 초안에 id로 끼워 넣음 (--graph <초안>)
@@ -94,6 +94,10 @@ const fn spec(name: &'static str, positionals: &'static [(&'static str, Nargs)],
 const RECORD_OPTS: &[&str] = &["--title", "--text", "--under", "--status", "--at", "--need", "--expect", "--by", "--why",
                                "--on", "--replaces", "--uses", "--ref", "--was", "--body", "--detail", "--append-detail",
                                "--supported-by", "--weakened-by"];
+/// `set` takes every record option plus `--rm-ref` (which `add`, having no refs yet, refuses).
+const SET_OPTS: &[&str] = &["--title", "--text", "--under", "--status", "--at", "--need", "--expect", "--by", "--why",
+                            "--on", "--replaces", "--uses", "--ref", "--was", "--body", "--detail", "--append-detail",
+                            "--supported-by", "--weakened-by", "--rm-ref"];
 
 const SPECS: [Spec; 22] = [
     spec("init", &[("root_id", Nargs::One)], &[], &["--title", "--text", "--project", "--at"],
@@ -114,10 +118,10 @@ const SPECS: [Spec; 22] = [
     spec("brief", &[("question", Nargs::Any)], &[], &[], "usage: rgraph brief [-h] [--graph GRAPH] [question ...]\n",
          "  question       선택: 특정 질문 id 또는 키워드 (지정 시 판단 브리핑 출력)\n", ""),
     spec("find", &[("query", Nargs::Any)], &["--json"],
-         &["--kind", "--status", "--under", "--ref", "--since", "--until", "--limit"],
-         "usage: rgraph find [-h] [--graph GRAPH] [--kind K] [--status S] [--under Q] [--ref P] [--since DATE] [--until DATE] [--limit N] [--json] [query ...]\n",
+         &["--kind", "--status", "--under", "--ref", "--since", "--until", "--limit", "--offset"],
+         "usage: rgraph find [-h] [--graph GRAPH] [--kind K] [--status S] [--under Q] [--ref P] [--since DATE] [--until DATE] [--limit N] [--offset N] [--json] [query ...]\n",
          "  query          선택: 공백 구분 검색어 (AND 매칭)\n",
-         "  --kind K       question|claim|work|decision (반복·쉼표 가능)\n  --status S     상태 필터 (반복·쉼표 가능)\n  --under Q      특정 Question 및 하위 분기로 제한\n  --ref P        ref/shows 경로 부분 일치\n  --since DATE   YYYY-MM-DD 이후\n  --until DATE   YYYY-MM-DD 이전\n  --limit N      최대 출력 수 (기본 20, 최대 200)\n  --json         구조화 JSON 출력\n"),
+         "  --kind K       question|claim|work|decision (반복·쉼표 가능)\n  --status S     상태 필터 (반복·쉼표 가능)\n  --under Q      특정 Question 및 하위 분기로 제한\n  --ref P        ref/shows 경로 부분 일치\n  --since DATE   YYYY-MM-DD 이후\n  --until DATE   YYYY-MM-DD 이전\n  --limit N      최대 출력 수 (기본 20, 1~200; 200 초과는 오류)\n  --offset N     앞에서 건너뛸 결과 수 (기본 0; 다음 페이지는 안내된 `--offset` 또는 JSON `next_offset`)\n  --json         구조화 JSON 출력 (total·offset·limit·shown·omitted·next_offset·graph_hash·results)\n"),
     spec("add", &[("kind", Nargs::One), ("id", Nargs::One)], &[], RECORD_OPTS,
          "usage: rgraph add [-h] [--graph GRAPH] kind id [--title TITLE] --text TEXT [--under Q] ...\n",
          "  kind           question|claim|work|decision\n  id             소문자 kebab-case id\n",
@@ -126,15 +130,16 @@ const SPECS: [Spec; 22] = [
          &["--at", "--supports", "--weakens", "--shows", "--ref", "--detail", "--amend", "--expect-hash"],
          "usage: rgraph outcome [-h] [--graph GRAPH] [--amend N|oN] [--expect-hash H] [--done] [--supports C] [--weakens C] [--shows S] [--detail TEXT] work [text]\n",
          "  work           Work id\n  text           결과 한 문장 (--amend에서는 생략 가능)\n",
-         "  --at DATE      YYYY-MM-DD (생략 시 로컬 오늘 날짜)\n  --amend N|oN   기존 outcome #N 또는 id(`o1`) 제자리 수정 (`rgraph show --full` 확인)\n  --expect-hash  --amend 대상의 [hash] 확인값 (동시 수정 충돌 방지)\n  --no-keep-detail --amend 문장 교체 시 원문을 detail에 보존하지 않음\n  --done         Work status를 done으로 변경\n  --supports C   지지하는 Claim id (반복 가능)\n  --weakens C    약화하는 Claim id (반복 가능)\n  --shows S      `<supports|weakens|context>|경로|설명` (반복 가능)\n  --ref PATH     참고 보고서/로그 경로 (반복 가능)\n  --detail TEXT  세부 수치·플래그 (기존 detail 뒤에 덧붙임)\n"),
-    spec("position", &[("question", Nargs::One), ("text", Nargs::Optional)], &["--hold"], &["--at", "--covers"],
-         "usage: rgraph position [-h] [--graph GRAPH] [--hold] [--at DATE] [--covers REFS] question [text]\n",
-         "  question       Question id\n  text           현재 입장 문장 (--hold 사용 시 생략)\n",
-         "  --hold         새 결과 검토 후 기존 입장이 그대로 유효함을 기록 (이력 중복 방지)\n  --at DATE      YYYY-MM-DD (생략 시 로컬 오늘 날짜)\n  --covers REFS  검토 완료한 결과 ref (예: `w1#o2`, 생략 시 최신 직접 결과 자동 기록)\n"),
-    spec("set", &[("id", Nargs::One)], &[], RECORD_OPTS,
-         "usage: rgraph set [-h] [--graph GRAPH] id [--status S] [--title TITLE] [--text TEXT] [--append-detail TEXT] ...\n",
+         "  --at DATE      YYYY-MM-DD (생략 시 로컬 오늘 날짜)\n  --amend N|oN   기존 outcome #N 또는 id(`o1`) 제자리 수정 (`rgraph show --full` 확인)\n  --expect-hash  --amend 대상의 [hash] 확인값 (동시 수정 충돌 방지)\n  --no-keep-detail --amend 문장 교체 시 원문을 detail에 보존하지 않음\n  --done         Work status를 done으로 변경\n  --supports C   지지하는 Claim id (반복 가능)\n  --weakens C    약화하는 Claim id (반복 가능)\n  --shows S      `<supports|weakens|context>|경로|설명` (반복 가능, 경로는 --ref처럼 프로젝트 루트 기준)\n  --ref PATH     참고 보고서/로그 경로 (프로젝트 루트 기준, 반복 가능)\n  --detail TEXT  세부 수치·플래그 (기존 detail 뒤에 덧붙임)\n"),
+    spec("position", &[("question", Nargs::One), ("text", Nargs::Optional)], &["--hold", "--no-keep-detail"],
+         &["--at", "--covers", "--amend", "--expect-hash"],
+         "usage: rgraph position [-h] [--graph GRAPH] [--hold] [--at DATE] [--covers REFS] [--amend N|latest [--expect-hash H] [--no-keep-detail]] question [text]\n",
+         "  question       Question id\n  text           현재 입장 문장 (--hold 사용 시 생략, --amend 시 새 문장)\n",
+         "  --hold         새 결과 검토 후 기존 입장이 그대로 유효함을 기록 (이력 중복 방지)\n  --at DATE      YYYY-MM-DD (생략 시 로컬 오늘 날짜)\n  --covers REFS  검토 완료한 결과 ref (예: `w1#o2`, 생략 시 최신 직접 결과 자동 기록)\n  --amend N|latest 기존 position #N의 문장만 제자리 수정 (at·covers 유지, 검토로 치지 않음; 예: `rgraph position <q> --amend 3 \"새 문장\"`, #번호·[hash]는 `rgraph show <q> --full`)\n  --expect-hash  --amend 대상의 [hash] 확인값 (position이 여러 건이면 latest에 필요)\n  --no-keep-detail --amend 문장 교체 시 원문을 Question detail에 보존하지 않음\n"),
+    spec("set", &[("id", Nargs::One)], &[], SET_OPTS,
+         "usage: rgraph set [-h] [--graph GRAPH] id [--status S] [--title TITLE] [--text TEXT] [--append-detail TEXT] [--rm-ref P] ...\n",
          "  id             대상 기록 id\n",
-         "  --supported-by W Claim 전용: 지지 근거 Work id (`w` 또는 `w#oN`, 반복 가능)\n  --weakened-by W  Claim 전용: 약화 근거 Work id (`w` 또는 `w#oN`, 반복 가능)\n  --title/--text/--under/--need/--expect/--by/--why/--on/--replaces/--uses/--ref/--was/--body/--detail/--append-detail\n"),
+         "  --supported-by W Claim 전용: 지지 근거 Work id (`w` 또는 `w#oN`, 반복 가능)\n  --weakened-by W  Claim 전용: 약화 근거 Work id (`w` 또는 `w#oN`, 반복 가능)\n  --rm-ref P     ref에서 정확히 일치하는 항목 삭제 (반복 가능, 쉼표로 나누지 않음, --ref 추가보다 먼저 적용)\n  --title/--text/--under/--need/--expect/--by/--why/--on/--replaces/--uses/--ref/--was/--body/--detail/--append-detail\n  문자열 필드(--title·--text·--status·--under·--need·--expect·--by·--why·--body·--detail·--at)는 덮어쓰고, 목록 필드(--on·--uses·--was·--replaces·--ref·--append-detail)는 기존 값 뒤에 추가합니다 (ref 삭제는 --rm-ref)\n  `set`은 상태를 자동으로 바꾸지 않음: --supported-by/--weakened-by로 근거를 이어도 Claim 상태는 --status로 직접 정합니다\n"),
     spec("apply", &[("file", Nargs::Optional)], &["--schema", "--dry-run"], &[],
          "usage: rgraph apply [-h] [--graph GRAPH] [--schema] [--dry-run] [file]\n",
          "  file           JSON 파일 경로 (생략 또는 `-`이면 stdin에서 읽음)\n",
@@ -236,7 +241,16 @@ fn parse_args(argv: &[String]) -> Args {
     let Some(cmd) = argv.get(i) else { usage_error(TOP_USAGE, "rgraph", "the following arguments are required: cmd") };
     let Some(spec) = SPECS.iter().find(|s| s.name == cmd) else {
         let names: Vec<String> = SPECS.iter().map(|s| format!("'{}'", s.name)).collect();
-        let cmd_hint = match cmd.to_ascii_lowercase().as_str() {
+        let lowered = cmd.to_ascii_lowercase();
+        let kind_hint;
+        let cmd_hint = match lowered.as_str() {
+            "question" | "claim" | "work" | "decision" => {
+                kind_hint = format!(" (힌트: 새 기록 추가는 `rgraph add {lowered} <id> --title \"…\" --text \"…\" --under <질문>`)");
+                kind_hint.as_str()
+            }
+            "decide" => {
+                " (힌트: 결정 기록은 `rgraph add decision <id> --title \"…\" --text \"…\" --under <질문> --by user --why \"…\"`)"
+            }
             "edit" | "update" | "modify" | "change" => {
                 " (힌트: 기존 기록 수정은 `rgraph set <id> [--status S] [--title \"…\"] [--text \"…\"] [--append-detail \"…\"]`)"
             }
@@ -346,16 +360,28 @@ fn parse_args(argv: &[String]) -> Args {
             " (힌트: 결과 문장은 플래그 없이 위치 인자로 넘깁니다: `rgraph outcome <work-id> \"결과 문장\" [--done]`)"
         } else if spec.name == "add" && flags.iter().any(|f| *f == "--id") {
             " (힌트: id는 플래그가 아니라 위치 인자입니다: `rgraph add <kind> <id> --title \"…\" --text \"…\" --under <질문>`)"
-        } else if spec.name == "add" && flags.iter().any(|f| matches!(*f, "--parent" | "--question" | "--for")) {
+        } else if spec.name == "add" && flags.iter().any(|f| matches!(*f, "--parent" | "--question" | "--for" | "--q")) {
             " (힌트: 소속 질문은 `--under <question-id>`로 지정합니다)"
-        } else if spec.name == "add" && flags.iter().any(|f| matches!(*f, "--summary" | "--desc" | "--description")) {
+        } else if spec.name == "add" && flags.iter().any(|f| matches!(*f, "--summary" | "--desc" | "--description" | "--hypothesis")) {
             " (힌트: 기록 본문은 `--text \"…\"`로 지정합니다)"
         } else if matches!(spec.name, "add" | "set" | "outcome")
-            && flags.iter().any(|f| matches!(*f, "--log" | "--file" | "--path"))
+            && flags.iter().any(|f| matches!(*f, "--log" | "--file" | "--path" | "--refs"))
         {
-            " (힌트: 로그·보고서 경로는 `--ref <경로>`로 지정합니다)"
+            " (힌트: 로그·보고서 경로는 `--ref <경로>`로 지정합니다 — 여러 경로는 `--ref`를 반복)"
         } else if spec.name == "position" && flags.iter().any(|f| matches!(*f, "--text" | "--summary")) {
             " (힌트: 입장 문장은 위치 인자입니다: `rgraph position <question-id> \"…\"`, 기존 입장 유지는 `--hold`)"
+        } else if spec.name == "find" && flags.iter().any(|f| matches!(*f, "--type" | "--record-type")) {
+            " (힌트: 종류 필터는 `--kind <question|claim|work|decision>`입니다)"
+        } else if spec.name == "find" && flags.iter().any(|f| matches!(*f, "--page" | "--skip")) {
+            " (힌트: 페이지 이동은 `--offset <N>`입니다)"
+        } else if spec.name == "find" && flags.iter().any(|f| *f == "--full") {
+            " (힌트: `find`에는 `--full`이 없습니다 — 기계 읽기는 `--json`, 개별 기록 전문은 `rgraph show <id> --full`)"
+        } else if spec.name == "set" && flags.iter().any(|f| matches!(*f, "--remove-ref" | "--replace-ref" | "--clear-ref")) {
+            " (힌트: ref 제거는 `--rm-ref <경로>`입니다)"
+        } else if spec.name == "add" && flags.iter().any(|f| *f == "--rm-ref") {
+            " (힌트: `--rm-ref`는 기존 기록용입니다: `rgraph set <id> --rm-ref <경로>`)"
+        } else if spec.name == "add" && unknown.iter().all(|u| !u.starts_with('-')) {
+            " (힌트: `add`의 제목과 본문은 위치 인자가 아니라 `--title \"…\" --text \"…\"` 옵션으로 넘깁니다)"
         } else {
             ""
         };
@@ -966,6 +992,12 @@ fn cmd_find(a: &Args) -> Result<i32> {
         }
         None => find::DEFAULT_LIMIT,
     };
+    let offset = match a.option("--offset") {
+        Some(raw) => base::strip(raw)
+            .parse::<usize>()
+            .map_err(|_| Error::cli(format!("--offset 값이 잘못됨: `{raw}` (0 이상의 정수)")))?,
+        None => 0,
+    };
     let opts = find::FindOpts {
         query: a.many("query").join(" "),
         kinds,
@@ -975,6 +1007,7 @@ fn cmd_find(a: &Args) -> Result<i32> {
         since: a.option("--since").map(base::strip).filter(|s| !s.is_empty()).map(str::to_string),
         until: a.option("--until").map(base::strip).filter(|s| !s.is_empty()).map(str::to_string),
         limit,
+        offset,
     };
     let res = find::query(&g, &opts)?;
     if a.flag("--json") {
@@ -1197,6 +1230,8 @@ fn cmd_outcome(a: &Args) -> Result<i32> {
     for raw in a.option_all("--shows") {
         incoming_shows.push(parse_show(raw)?);
     }
+    // Before any dedup, so two spellings of one file land once.
+    let show_notes = apply::normalize_shows(&mut incoming_shows, &graph_path);
 
     let act = acting(&graph_path, &caller)?;
     let _lock = graph::lock_for(&graph_path)?;
@@ -1260,11 +1295,7 @@ fn cmd_outcome(a: &Args) -> Result<i32> {
             }
         }
         o.bears = merged_bears;
-        for sh in incoming_shows {
-            if !o.shows.contains(&sh) {
-                o.shows.push(sh);
-            }
-        }
+        push_shows(&mut o.shows, incoming_shows);
         let new_text_preview = o.text.clone();
         let new_hash = graph::outcome_hash(o);
         if text_changed && !a.flag("--no-keep-detail") {
@@ -1293,6 +1324,9 @@ fn cmd_outcome(a: &Args) -> Result<i32> {
             say(&format!("  이전: {}", text::cut(&old_text, 120)));
             say(&format!("  변경: {}", text::cut(&new_text_preview, 120)));
         }
+        for n in &show_notes {
+            say(n);
+        }
         if body_len > check::TEXT_MAX_CHARS {
             say(&format!(
                 "권고: `{id}` outcome이 {body_len}자입니다 ({}자 이하 권장, 핵심 결론을 첫 문장에 두세요 — `rgraph outcome {id} --amend {} \"…\"`로 다듬을 수 있습니다)",
@@ -1318,13 +1352,15 @@ fn cmd_outcome(a: &Args) -> Result<i32> {
     push_unique_bears(&mut bears, incoming_bears, &g);
     let rec = g.records.get_mut(&id).unwrap();
     let oid = rec.next_outcome_id();
+    let mut shows = Vec::new();
+    push_shows(&mut shows, incoming_shows);
     rec.outcomes.push(Outcome {
         id: Some(oid.clone()),
         at: at.clone(),
         ts: Some(base::now_iso()),
         text: body,
         bears,
-        shows: incoming_shows,
+        shows,
     });
     push_refs(&mut rec.refs, a.option_all("--ref"), &graph_path);
     for raw in a.option_all("--detail") {
@@ -1344,6 +1380,9 @@ fn cmd_outcome(a: &Args) -> Result<i32> {
     let after_hash = graph::file_fingerprint(&graph_path);
     log_write_nonfatal(&graph_path, &caller, act.as_ref(), &[id.clone()], None, after_hash.as_deref());
     say(&format!("outcome 추가함: `{id}` [{status}] ({at}, 총 {count}건, `{oid}`)"));
+    for n in &show_notes {
+        say(n);
+    }
     if body_len > check::TEXT_MAX_CHARS {
         say(&format!(
             "권고: `{id}` outcome이 {body_len}자입니다 ({}자 이하 권장, 핵심 결론을 첫 문장에 두세요 — 중복 추가하지 말고 `rgraph outcome {id} --amend {count} \"…\"`로 다듬으세요)",
@@ -1363,17 +1402,95 @@ fn cmd_outcome(a: &Args) -> Result<i32> {
 
 fn cmd_position(a: &Args) -> Result<i32> {
     let caller = Caller::from_env();
-    let graph_path = resolve_graph(a.graph.as_deref(), &caller)?;
     let want = clean_id(a.one("question").unwrap_or(""));
     let hold = a.flag("--hold");
     let body_opt = a.one("text").map(base::strip).filter(|s| !s.is_empty()).map(str::to_string);
+    // `--amend` is checked first, before the graph is even located: `position q --amend "문장"`
+    // takes the sentence as the option's value and must fail here with nothing written.
+    let amend = match a.option("--amend") {
+        Some(v) => Some(apply::parse_position_target(v).ok_or_else(|| {
+            Error::cli(format!(
+                "--amend 값 `{}`이 잘못됨 — 1부터 시작하는 position 번호 또는 `latest`가 필요합니다 (예: rgraph position <q> --amend 3 \"새 문장\"; #번호·[hash]는 `rgraph show <q> --full`)",
+                text::cut(v, 40)
+            ))
+        })?),
+        None => None,
+    };
+    let expect_hash = match a.option("--expect-hash") {
+        Some(v) => {
+            let s = base::strip(v);
+            if s.is_empty() {
+                return Err(Error::cli("--expect-hash 값이 비어 있습니다 (`rgraph show <q> --full`로 [hash]를 확인하세요)"));
+            }
+            Some(s)
+        }
+        None => None,
+    };
+    let Some(target) = amend else {
+        if expect_hash.is_some() {
+            return Err(Error::cli("--expect-hash는 --amend와 함께 사용합니다"));
+        }
+        if a.flag("--no-keep-detail") {
+            return Err(Error::cli("--no-keep-detail은 --amend와 함께 사용합니다"));
+        }
+        return cmd_position_record(a, &caller, &want, hold, body_opt);
+    };
+    if hold {
+        return Err(Error::cli("--amend는 문장만 고칩니다 — --hold와 함께 쓸 수 없습니다 (재검토 기록은 `rgraph position <q> --hold`)"));
+    }
+    if !a.option_all("--covers").is_empty() {
+        return Err(Error::cli("--amend는 covers를 바꾸지 않습니다 — --covers와 함께 쓸 수 없습니다 (검토 범위는 `rgraph position <q> --hold --covers …`)"));
+    }
+    if a.option("--at").is_some() {
+        return Err(Error::cli("--amend는 날짜를 바꾸지 않습니다 — --at과 함께 쓸 수 없습니다 (재검토 날짜는 `rgraph position <q> --hold --at <날짜>`)"));
+    }
+    let body = body_opt.ok_or_else(|| Error::cli("--amend에 새 position 문장이 필요합니다 (예: rgraph position <q> --amend 3 \"새 문장\")"))?;
+
+    let graph_path = resolve_graph(a.graph.as_deref(), &caller)?;
+    let act = acting(&graph_path, &caller)?;
+    let _lock = graph::lock_for(&graph_path)?;
+    let mut g = load(&graph_path)?;
+    g.ensure_clean()?;
+    let id = g.resolve(&want).ok_or_else(|| Error::cli(format!("`{want}`가 그래프에 없습니다")))?.to_string();
+    if g.records[&id].kind != "Question" {
+        return Err(Error::cli(format!("`{id}`는 Question이 아닙니다 ({})", g.records[&id].kind)));
+    }
+    let am = apply::amend_position(&mut g, &id, target, &body, expect_hash, !a.flag("--no-keep-detail"))?;
+    if !am.changed {
+        say(&format!("position #{} 변경 없음: `{id}` ({}, [{}]) — 같은 문장입니다", am.num, am.at, am.new_hash));
+        return Ok(0);
+    }
+    g.compact_position_covers(&id);
+    let warns = validate_and_save(&mut g, &graph_path, &id, false, false)?;
+    let after_hash = graph::file_fingerprint(&graph_path);
+    log_write_nonfatal(&graph_path, &caller, act.as_ref(), &[id.clone()], None, after_hash.as_deref());
+    say(&format!("position #{} 수정함: `{id}` ({}, [{}])", am.num, am.at, am.new_hash));
+    say(&format!("  이전: {}", text::cut(&am.old_text, 120)));
+    say(&format!("  변경: {}", text::cut(&am.new_text, 120)));
+    let body_len = base::len(&am.new_text);
+    if body_len > check::TEXT_MAX_CHARS {
+        say(&format!(
+            "권고: `{id}` position이 {body_len}자입니다 ({}자 이하 권장, 핵심 결론을 첫 문장에 두세요 — `rgraph position {id} --amend {} \"…\"`로 다시 다듬을 수 있습니다)",
+            check::TEXT_MAX_CHARS,
+            am.num
+        ));
+    }
+    for w in warns {
+        say(&format!("권고: {w}"));
+    }
+    Ok(0)
+}
+
+/// `position <q> "…"` (a new position) or `position <q> --hold` (the latest one re-reviewed).
+fn cmd_position_record(a: &Args, caller: &Caller, want: &str, hold: bool, body_opt: Option<String>) -> Result<i32> {
     if hold && body_opt.is_some() {
         return Err(Error::cli("--hold는 기존 입장을 그대로 유지할 때 씁니다 (새 입장으로 바꾸려면 --hold 없이 문장을 넘기세요)"));
     }
     if !hold && body_opt.is_none() {
-        return Err(Error::cli("position 문장이 비어 있습니다 (기존 입장 유지는 `--hold`)"));
+        return Err(Error::cli("position 문장이 비어 있습니다 (기존 입장 유지는 `--hold`, 문장 수정은 `--amend <번호> \"…\"`)"));
     }
-    let act = acting(&graph_path, &caller)?;
+    let graph_path = resolve_graph(a.graph.as_deref(), caller)?;
+    let act = acting(&graph_path, caller)?;
     let _lock = graph::lock_for(&graph_path)?;
     let mut g = load(&graph_path)?;
     g.ensure_clean()?;
@@ -1399,9 +1516,10 @@ fn cmd_position(a: &Args) -> Result<i32> {
         last.reviewed_at = Some(at.clone());
         last.reviewed_ts = Some(base::now_iso());
         apply::merge_covers(&mut last.covers, covers);
+        g.compact_position_covers(&id);
         let warns = validate_and_save(&mut g, &graph_path, &id, false, false)?;
         let after_hash = graph::file_fingerprint(&graph_path);
-        log_write_nonfatal(&graph_path, &caller, act.as_ref(), &[id.clone()], None, after_hash.as_deref());
+        log_write_nonfatal(&graph_path, caller, act.as_ref(), &[id.clone()], None, after_hash.as_deref());
         say(&format!("position 유지 확인함: `{id}` (확인 {at}, 기존 입장 유지)"));
         for w in warns {
             say(&format!("권고: {w}"));
@@ -1414,12 +1532,16 @@ fn cmd_position(a: &Args) -> Result<i32> {
     let rec = g.records.get_mut(&id).unwrap();
     rec.positions.push(Dated::new(at.clone(), Some(base::now_iso()), body, covers));
     let count = rec.positions.len();
+    g.compact_position_covers(&id);
     let warns = validate_and_save(&mut g, &graph_path, &id, false, false)?;
     let after_hash = graph::file_fingerprint(&graph_path);
-    log_write_nonfatal(&graph_path, &caller, act.as_ref(), &[id.clone()], None, after_hash.as_deref());
+    log_write_nonfatal(&graph_path, caller, act.as_ref(), &[id.clone()], None, after_hash.as_deref());
     say(&format!("position 추가함: `{id}` ({at}, 총 {count}건)"));
     if body_len > check::TEXT_MAX_CHARS {
-        say(&format!("권고: `{id}` position이 {body_len}자입니다 ({}자 이하 권장, 핵심 결론을 첫 문장에 두세요 — 중복 추가 대신 다음 갱신부터 간결하게 쓰세요)", check::TEXT_MAX_CHARS));
+        say(&format!(
+            "권고: `{id}` position이 {body_len}자입니다 ({}자 이하 권장, 핵심 결론을 첫 문장에 두세요 — 중복 추가하지 말고 `rgraph position {id} --amend {count} \"…\"`로 다듬으세요)",
+            check::TEXT_MAX_CHARS
+        ));
     }
     for w in warns {
         say(&format!("권고: {w}"));
@@ -1437,10 +1559,13 @@ fn cmd_set(a: &Args) -> Result<i32> {
     g.ensure_clean()?;
     let id = g.resolve(&want).ok_or_else(|| Error::cli(format!("`{want}`가 그래프에 없습니다")))?.to_string();
     let old_status = g.records[&id].status.clone();
+    let removed_refs: Vec<String> = a.option_all("--rm-ref").iter().map(|v| base::strip(v).to_string()).collect();
     let overwrote_detail = {
         let rec = g.records.get_mut(&id).unwrap();
         let had_detail = rec.detail.as_deref().is_some_and(|d| !d.is_empty());
         let old_detail = rec.detail.clone();
+        // Removals run before `--ref` additions, so `--rm-ref "a,b" --ref "a,b"` splits a joined entry.
+        apply::remove_refs(rec, &removed_refs, "--rm-ref")?;
         apply_record_options(rec, a, &graph_path)?;
         had_detail && a.option("--detail").is_some() && rec.detail != old_detail
     };
@@ -1465,6 +1590,13 @@ fn cmd_set(a: &Args) -> Result<i32> {
     }
     log_write_nonfatal(&graph_path, &caller, act.as_ref(), &logged_ids, Some(&id), after_hash.as_deref());
     say(&format!("수정함: {kind} `{id}` [{status}]"));
+    let mut said_removed: Vec<&str> = Vec::new();
+    for r in &removed_refs {
+        if !said_removed.contains(&r.as_str()) {
+            said_removed.push(r);
+            say(&format!("ref에서 삭제함: `{r}`"));
+        }
+    }
     for (wid, out_num, oid, dir) in &linked {
         let otag = oid.as_deref().map_or_else(|| format!("#{out_num}"), |x| format!("#{out_num}({x})"));
         say(&format!("근거 연결함: Work `{wid}` outcome {otag} → {dir} `{id}`"));

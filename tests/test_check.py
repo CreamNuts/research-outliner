@@ -89,7 +89,7 @@ class CheckTest(ProjectCase):
         rp = self.rgraph("position", "data-q", long_msg)
         self.assertEqual(rp.returncode, 0, rp.stderr)
         self.assertIn("권고: `data-q` position이 170자입니다", rp.stdout)
-        self.assertIn("중복 추가 대신", rp.stdout)
+        self.assertIn("중복 추가하지 말고 `rgraph position data-q --amend 3 \"…\"`로 다듬으세요", rp.stdout)
         # 2. Writing a long outcome warns immediately with anti-duplicate guidance, exit 0
         ro = self.rgraph("outcome", "fetch-more-stations", long_msg)
         self.assertEqual(ro.returncode, 0, ro.stderr)

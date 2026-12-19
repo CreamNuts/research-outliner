@@ -125,6 +125,198 @@ pub fn push_refs(target: &mut Vec<String>, items: &[String], graph_path: &str) {
     }
 }
 
+/// Removes every `ref` entry exactly equal to each value (outer whitespace trimmed, never split on
+/// commas: the entry to drop may itself be a legacy comma-joined string). Runs before any `--ref`
+/// addition. Fails without changing anything when a value is empty or matches no entry.
+pub fn remove_refs(rec: &mut Record, values: &[String], ctx: &str) -> Result<()> {
+    let wanted: Vec<&str> = values.iter().map(|v| base::strip(v)).collect();
+    for v in &wanted {
+        if v.is_empty() {
+            return Err(Error::cli(format!("{ctx} 값이 비어 있습니다 (지울 ref 항목을 그대로 지정하세요; {})", ref_listing(rec))));
+        }
+        if !rec.refs.iter().any(|r| r == v) {
+            return Err(Error::cli(format!("{ctx}: `{}`의 ref에 `{v}`가 없습니다 ({})", rec.id, ref_listing(rec))));
+        }
+    }
+    rec.refs.retain(|r| !wanted.contains(&r.as_str()));
+    Ok(())
+}
+
+fn ref_listing(rec: &Record) -> String {
+    if rec.refs.is_empty() {
+        return "현재 ref 없음".to_string();
+    }
+    let shown: Vec<String> = rec.refs.iter().take(8).map(|r| format!("`{r}`")).collect();
+    let extra = rec.refs.len().saturating_sub(8);
+    let tail = if extra > 0 { format!(" 외 {extra}건") } else { String::new() };
+    format!("현재 ref: {}{tail}", shown.join(", "))
+}
+
+/// Absolute paths (`/…`, `\…`, `C:…`), home paths (`~…`) and URLs (`scheme://…`) name their own place.
+fn names_own_place(p: &str) -> bool {
+    let b = p.as_bytes();
+    p.starts_with('/') || p.starts_with('\\') || p.starts_with('~') || p.contains("://")
+        || (b.len() >= 2 && b[0].is_ascii_alphabetic() && b[1] == b':')
+}
+
+/// A relative path's components with `.` dropped and `..` folded into the one before it (a
+/// leading `..` stays), purely lexically: the filesystem is never asked.
+fn lexical_parts(p: &str) -> Vec<String> {
+    let mut out: Vec<String> = Vec::new();
+    for c in Path::new(p).components() {
+        match c {
+            std::path::Component::Normal(s) => out.push(s.to_string_lossy().into_owned()),
+            std::path::Component::ParentDir => {
+                if out.last().is_some_and(|l| l != "..") {
+                    out.pop();
+                } else {
+                    out.push("..".to_string());
+                }
+            }
+            _ => {}
+        }
+    }
+    out
+}
+
+/// The project-root-relative form (`<root>/<path>`, `<root>` = the graph folder's parent) of an
+/// outcome `shows` path written relative to the graph folder (the legacy reading). `Some` only when
+/// the file exists under the graph folder, not already at `<root>/<path>`, and the rewritten path
+/// stays inside `<root>` and exists there. Absolute, `~`, URL and unknown paths are left alone.
+pub fn normalize_show_path(raw: &str, graph_path: &str) -> Option<String> {
+    if names_own_place(raw) {
+        return None;
+    }
+    let gdir = Path::new(graph_path).parent()?;
+    let root = gdir.parent()?;
+    let gname = gdir.file_name()?.to_str()?;
+    let as_given = lexical_parts(raw);
+    if as_given.first().is_none_or(|f| f != "..") && root.join(raw).exists() {
+        return None;
+    }
+    if !gdir.join(raw).exists() {
+        return None;
+    }
+    let canon = lexical_parts(&format!("{gname}/{raw}"));
+    if canon.first().is_none_or(|f| f == "..") {
+        return None;
+    }
+    let c = canon.join("/");
+    (c != raw && root.join(&c).exists()).then_some(c)
+}
+
+/// Normalizes incoming `shows` paths in place (see [`normalize_show_path`]) and returns one note per
+/// rewritten path, for the command's output.
+pub fn normalize_shows(shows: &mut [Show], graph_path: &str) -> Vec<String> {
+    let mut notes = Vec::new();
+    for s in shows.iter_mut() {
+        if let Some(c) = normalize_show_path(&s.path, graph_path) {
+            let note = format!("참고: shows 경로를 프로젝트 루트 기준으로 정규화: `{}` → `{c}`", s.path);
+            if !notes.contains(&note) {
+                notes.push(note);
+            }
+            s.path = c;
+        }
+    }
+    notes
+}
+
+/// Appends `shows` entries not already present (after normalization, so two spellings of one file
+/// land once).
+pub fn push_shows(target: &mut Vec<Show>, incoming: Vec<Show>) {
+    for sh in incoming {
+        if !target.contains(&sh) {
+            target.push(sh);
+        }
+    }
+}
+
+/// Which position `--amend` / `position_amend.target` names: a 1-based number or `latest`.
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum PositionTarget {
+    Number(usize),
+    Latest,
+}
+
+/// `latest` (any case) or a positive integer (`3` or `#3`); anything else is `None`.
+pub fn parse_position_target(raw: &str) -> Option<PositionTarget> {
+    let s = base::strip(raw);
+    if s.eq_ignore_ascii_case("latest") {
+        return Some(PositionTarget::Latest);
+    }
+    let digits = s.strip_prefix('#').unwrap_or(s);
+    if digits.is_empty() || !digits.bytes().all(|b| b.is_ascii_digit()) {
+        return None;
+    }
+    digits.parse::<usize>().ok().filter(|n| *n >= 1).map(PositionTarget::Number)
+}
+
+pub struct PositionAmended {
+    /// 1-based position number.
+    pub num: usize,
+    pub at: String,
+    pub old_text: String,
+    pub new_text: String,
+    pub new_hash: String,
+    pub changed: bool,
+}
+
+/// Rewrites the `text` of one position of Question `qid` in place — its `at`, `ts`, `reviewed_*`
+/// and `covers` stay as they were, so amending wording is never a fresh review. `latest` needs a
+/// single position or `expect_hash`; `expect_hash` (>= 4 hex) must prefix the position's `[hash]`.
+/// The replaced wording is archived in the Question's `detail` unless `keep_detail` is false.
+pub fn amend_position(
+    g: &mut Graph,
+    qid: &str,
+    target: PositionTarget,
+    text: &str,
+    expect_hash: Option<&str>,
+    keep_detail: bool,
+) -> Result<PositionAmended> {
+    let len = g.records[qid].positions.len();
+    if len == 0 {
+        return Err(Error::cli(format!(
+            "`{qid}`에 수정할 position이 없습니다 — 먼저 `rgraph position {qid} \"…\"`로 입장을 기록하세요"
+        )));
+    }
+    let idx = match target {
+        PositionTarget::Latest => {
+            if len > 1 && expect_hash.is_none() {
+                return Err(Error::cli(format!(
+                    "`{qid}`에 position이 {len}건 있습니다. 동시 수정 충돌을 막으려면 번호(1~{len}, `rgraph show {qid} --full` 확인) 또는 expect-hash를 지정하세요"
+                )));
+            }
+            len - 1
+        }
+        PositionTarget::Number(n) if n <= len => n - 1,
+        PositionTarget::Number(n) => {
+            return Err(Error::cli(format!("`{qid}` position #{n}이 없습니다 (유효 범위: 1~{len}, `rgraph show {qid} --full` 확인)")));
+        }
+    };
+    let cur_hash = graph::position_hash(&g.records[qid].positions[idx]);
+    if let Some(want) = expect_hash {
+        if want.len() < 4 || !cur_hash.starts_with(want) {
+            return Err(Error::cli(format!(
+                "`{qid}` position #{} 내용이 그동안 바뀌었습니다 (기대 `{want}`, 현재 `{cur_hash}`) — `rgraph show {qid} --full`로 다시 확인하세요",
+                idx + 1
+            )));
+        }
+    }
+    let rec = g.records.get_mut(qid).expect("caller resolved the Question");
+    let p = &mut rec.positions[idx];
+    let at = p.at.clone();
+    let old_text = p.text.clone();
+    let changed = old_text != text;
+    if changed {
+        p.text = text.to_string();
+    }
+    let new_hash = graph::position_hash(p);
+    if changed && keep_detail {
+        append_detail_line(rec, &format!("[{at} position #{} 원문] {old_text}", idx + 1));
+    }
+    Ok(PositionAmended { num: idx + 1, at, old_text, new_text: text.to_string(), new_hash, changed })
+}
+
 pub fn push_unique_bears(target: &mut Vec<Bear>, incoming: Vec<Bear>, g: &Graph) {
     for b in incoming {
         let norm_claim = g.resolve(&b.claim).unwrap_or(&b.claim);
@@ -339,19 +531,42 @@ pub fn ops_schema() -> Value {
     let str_prop = || json!({"type": "string"});
     let str_desc = |d: &str| json!({"type": "string", "description": d});
     let str_arr = || json!({"type": "array", "items": {"type": "string"}});
-    item_props.insert("op".into(), json!({"type": "string", "enum": ["add", "outcome", "outcome_amend", "set", "position"]}));
+    item_props.insert(
+        "op".into(),
+        json!({"type": "string", "enum": ["add", "outcome", "outcome_amend", "set", "position", "position_amend"]}),
+    );
     item_props.insert("kind".into(), json!({"type": "string", "enum": ["question", "claim", "work", "decision"]}));
-    for k in ["id", "work", "question", "title", "text", "under", "status", "need", "expect", "by", "why", "body", "detail"] {
+    for k in ["id", "work", "question", "title", "under", "status", "need", "expect", "by", "why", "body", "detail"] {
         item_props.insert(k.into(), str_prop());
     }
-    item_props.insert("target".into(), str_desc("outcome_amend 대상: outcome id(예: o1), 1부터 번호, 또는 latest"));
-    item_props.insert("expect_hash".into(), str_desc("outcome_amend 대상 [hash] 확인값"));
+    item_props.insert("text".into(), str_desc("기록 문장 (position_amend: 바꿀 position 문장만 교체, at·covers 유지)"));
+    item_props.insert(
+        "target".into(),
+        str_desc("outcome_amend: outcome id(예: o1)·1부터 번호·latest / position_amend: 1부터 position 번호(정수 또는 문자열)·latest"),
+    );
+    item_props.insert("expect_hash".into(), str_desc("outcome_amend·position_amend 대상의 [hash] 확인값 (`rgraph show <id> --full`)"));
     item_props.insert("at".into(), str_desc("YYYY-MM-DD (생략 시 로컬 오늘 날짜)"));
-    for k in ["on", "uses", "was", "replaces", "ref", "append_detail", "covers", "supports", "weakens", "supported_by", "weakened_by"] {
+    for k in ["on", "uses", "was", "replaces", "append_detail", "covers", "supports", "weakens", "supported_by", "weakened_by"] {
         item_props.insert(k.into(), str_arr());
     }
+    item_props.insert(
+        "ref".into(),
+        json!({"type": "array", "items": {"type": "string"}, "description": "참고 보고서/로그 경로 (프로젝트 루트 기준, 기존 ref 뒤에 추가)"}),
+    );
+    item_props.insert(
+        "remove_ref".into(),
+        json!({
+            "type": "array",
+            "minItems": 1,
+            "items": {"type": "string", "minLength": 1},
+            "description": "set 전용: ref에서 지울 항목 (정확히 일치, 쉼표로 나누지 않음; 추가보다 먼저 적용)"
+        }),
+    );
     item_props.insert("done".into(), json!({"type": "boolean"}));
-    item_props.insert("no_keep_detail".into(), json!({"type": "boolean"}));
+    item_props.insert(
+        "no_keep_detail".into(),
+        json!({"type": "boolean", "description": "outcome_amend·position_amend: 문장 교체 시 원문을 detail에 보존하지 않음"}),
+    );
     item_props.insert("hold".into(), json!({"type": "boolean", "description": "position 전용: true면 기존 입장이 최신 결과를 검토 후 유지됨을 기록"}));
     item_props.insert(
         "shows".into(),
@@ -362,7 +577,10 @@ pub fn ops_schema() -> Value {
                 "required": ["dir", "path"],
                 "properties": {
                     "dir": {"type": "string", "enum": ["supports", "weakens", "context"]},
-                    "path": {"type": "string"},
+                    "path": {
+                        "type": "string",
+                        "description": "프로젝트 루트(그래프 폴더의 상위) 기준 경로 — `--ref`와 같음; 그래프 폴더 기준 옛 경로는 자동 정규화"
+                    },
                     "caption": {"type": "string"}
                 }
             }
@@ -381,6 +599,7 @@ pub fn ops_schema() -> Value {
                 "items": {
                     "type": "object",
                     "required": ["op"],
+                    "description": "set의 문자열 필드(title·text·status·under·need·expect·by·why·body·detail·at)는 덮어쓰고, 목록 필드(on·uses·was·replaces·ref·append_detail)는 기존 값 뒤에 추가합니다 — ref 항목 삭제는 remove_ref",
                     "properties": Value::Object(item_props)
                 }
             }
@@ -825,6 +1044,32 @@ fn get_str_list(o: &Map<String, Value>, k: &str, ctx: &str, require_nonempty_if_
     }
 }
 
+/// `remove_ref`: a non-empty array of non-empty strings, each kept whole (unlike `get_str_list`,
+/// never split on commas — the entry to drop may itself be a legacy comma-joined string).
+fn get_remove_ref(o: &Map<String, Value>, ctx: &str) -> Result<Vec<String>> {
+    let Some(v) = o.get("remove_ref") else { return Ok(Vec::new()) };
+    let Some(arr) = v.as_array() else {
+        return Err(Error::cli(format!(
+            "{ctx}.remove_ref: 지울 ref 항목의 배열이어야 합니다 (예: [\"logs/a.md\"], 쉼표로 나누지 않음)"
+        )));
+    };
+    if arr.is_empty() {
+        return Err(Error::cli(format!("{ctx}.remove_ref: 비어 있습니다 (지울 항목을 하나 이상 지정하세요)")));
+    }
+    let mut out = Vec::with_capacity(arr.len());
+    for (idx, item) in arr.iter().enumerate() {
+        let Some(s) = item.as_str() else {
+            return Err(Error::cli(format!("{ctx}.remove_ref[{idx}]: 문자열이어야 합니다")));
+        };
+        let t = base::strip(s);
+        if t.is_empty() {
+            return Err(Error::cli(format!("{ctx}.remove_ref[{idx}]: 빈 문자열은 허용되지 않습니다")));
+        }
+        out.push(t.to_string());
+    }
+    Ok(out)
+}
+
 fn get_shows(o: &Map<String, Value>, ctx: &str) -> Result<Vec<Show>> {
     let Some(v) = o.get("shows").filter(|v| !v.is_null()) else {
         return Ok(Vec::new());
@@ -957,14 +1202,17 @@ pub fn execute(graph_path: &str, payload: &Value, dry_run: bool, in_conv: Option
     let mut check_title_ids: HashSet<String> = HashSet::new();
     let mut check_text_ids: HashSet<String> = HashSet::new();
     let mut extra_warn_ids: IndexSet<String> = IndexSet::new();
+    let mut compact_qs: IndexSet<String> = IndexSet::new();
+    let mut amend_warns: Vec<String> = Vec::new();
 
     for (idx, item) in ops.iter().enumerate() {
         let ctx = format!("ops[{idx}]");
         let Some(o) = item.as_object() else {
             return Err(Error::cli(format!("{ctx}: JSON 객체여야 합니다")));
         };
-        let op = get_str(o, "op", &ctx)?
-            .ok_or_else(|| Error::cli(format!("{ctx}.op: add|outcome|outcome_amend|set|position 중 하나가 필요합니다")))?;
+        let op = get_str(o, "op", &ctx)?.ok_or_else(|| {
+            Error::cli(format!("{ctx}.op: add|outcome|outcome_amend|set|position|position_amend 중 하나가 필요합니다"))
+        })?;
         let now_ts = base::now_iso();
         let today = base::today();
 
@@ -1080,7 +1328,10 @@ pub fn execute(graph_path: &str, payload: &Value, dry_run: bool, in_conv: Option
                 }
                 let mut bears = Vec::new();
                 push_unique_bears(&mut bears, incoming_bears, &g);
-                let shows = get_shows(o, &ctx)?;
+                let mut incoming_shows = get_shows(o, &ctx)?;
+                let show_notes = normalize_shows(&mut incoming_shows, graph_path);
+                let mut shows = Vec::new();
+                push_shows(&mut shows, incoming_shows);
                 let refs = get_str_list(o, "ref", &ctx, false)?;
                 let detail = get_str(o, "detail", &ctx)?;
                 let done = get_bool(o, "done", &ctx)?;
@@ -1113,6 +1364,7 @@ pub fn execute(graph_path: &str, payload: &Value, dry_run: bool, in_conv: Option
                 touched_set.insert(id.clone());
                 primary_candidates.push(id.clone());
                 lines.push(format!("outcome 추가함: `{id}` [{status}] ({at}, #{count} `{oid}` [{new_h}])"));
+                lines.extend(show_notes.into_iter().map(|n| format!("  {n}")));
             }
             "outcome_amend" => {
                 let hint = if o.contains_key("status") {
@@ -1181,7 +1433,8 @@ pub fn execute(graph_path: &str, payload: &Value, dry_run: bool, in_conv: Option
                 for c in wk {
                     incoming_bears.push(Bear { dir: "weakens".to_string(), claim: clean_id(&c) });
                 }
-                let incoming_shows = get_shows(o, &ctx)?;
+                let mut incoming_shows = get_shows(o, &ctx)?;
+                let show_notes = normalize_shows(&mut incoming_shows, graph_path);
                 let refs = get_str_list(o, "ref", &ctx, false)?;
                 let detail = get_str(o, "detail", &ctx)?;
                 let done = get_bool(o, "done", &ctx)?;
@@ -1211,11 +1464,7 @@ pub fn execute(graph_path: &str, payload: &Value, dry_run: bool, in_conv: Option
                     }
                 }
                 target_o.bears = merged.clone();
-                for sh in incoming_shows {
-                    if !target_o.shows.contains(&sh) {
-                        target_o.shows.push(sh);
-                    }
-                }
+                push_shows(&mut target_o.shows, incoming_shows);
                 let new_h = graph::outcome_hash(target_o);
                 let oid = target_o.id.clone();
                 if text_changed && !no_keep_detail {
@@ -1238,13 +1487,14 @@ pub fn execute(graph_path: &str, payload: &Value, dry_run: bool, in_conv: Option
                 primary_candidates.push(id.clone());
                 let otag = oid.map_or_else(|| format!("#{}", out_idx + 1), |x| format!("#{} `{x}`", out_idx + 1));
                 lines.push(format!("outcome 수정함: `{id}` [{status}] ({otag} [{new_h}])"));
+                lines.extend(show_notes.into_iter().map(|n| format!("  {n}")));
             }
             "set" => {
                 reject_unknown_fields(
                     o,
                     &[
                         "op", "id", "title", "text", "under", "status", "at", "need", "expect",
-                        "by", "why", "on", "uses", "was", "replaces", "ref", "body", "detail",
+                        "by", "why", "on", "uses", "was", "replaces", "ref", "remove_ref", "body", "detail",
                         "append_detail", "supported_by", "weakened_by",
                     ],
                     &ctx,
@@ -1254,6 +1504,7 @@ pub fn execute(graph_path: &str, payload: &Value, dry_run: bool, in_conv: Option
                     &get_str(o, "id", &ctx)?
                         .ok_or_else(|| Error::cli(format!("{ctx}.id: 수정할 기록 id가 필요합니다")))?,
                 );
+                let remove_ref = get_remove_ref(o, &ctx)?;
                 let id = g
                     .resolve(&want)
                     .ok_or_else(|| Error::cli(format!("{ctx}.id: `{want}`가 그래프에 없습니다")))?
@@ -1304,6 +1555,7 @@ pub fn execute(graph_path: &str, payload: &Value, dry_run: bool, in_conv: Option
                     || !uses.is_empty()
                     || !was.is_empty()
                     || !refs.is_empty()
+                    || !remove_ref.is_empty()
                     || !replaces.is_empty()
                     || !sup_by.is_empty()
                     || !wk_by.is_empty();
@@ -1359,6 +1611,7 @@ pub fn execute(graph_path: &str, payload: &Value, dry_run: bool, in_conv: Option
                     push_unique(&mut rec.on, &on, true);
                     push_unique(&mut rec.uses, &uses, true);
                     push_unique(&mut rec.was, &was, true);
+                    remove_refs(rec, &remove_ref, &format!("{ctx}.remove_ref"))?;
                     push_refs(&mut rec.refs, &refs, graph_path);
                     for rep in replaces {
                         if let Some(existing) = rec.replaces.iter_mut().find(|x| x.id == rep.id) {
@@ -1434,18 +1687,74 @@ pub fn execute(graph_path: &str, payload: &Value, dry_run: bool, in_conv: Option
                     lines.push(format!("position 추가함: `{id}` ({at}, 총 {count}건)"));
                 }
                 positioned_questions.insert(id.clone());
+                compact_qs.insert(id.clone());
                 touched_set.insert(id.clone());
                 primary_candidates.push(id);
             }
+            "position_amend" => {
+                let hint = if ["hold", "covers", "at"].iter().any(|k| o.contains_key(*k)) {
+                    "position_amend는 문장만 고칩니다 (재검토·날짜는 `\"op\": \"position\", \"hold\": true`)"
+                } else {
+                    ""
+                };
+                reject_unknown_fields(o, &["op", "question", "target", "text", "expect_hash", "no_keep_detail"], &ctx, hint)?;
+                let want = clean_id(
+                    &get_str(o, "question", &ctx)?
+                        .ok_or_else(|| Error::cli(format!("{ctx}.question: Question id가 필요합니다")))?,
+                );
+                let target = match o.get("target") {
+                    Some(Value::Number(n)) => n.as_u64().and_then(|v| usize::try_from(v).ok()).filter(|v| *v >= 1).map(PositionTarget::Number),
+                    Some(Value::String(s)) => parse_position_target(s),
+                    _ => None,
+                }
+                .ok_or_else(|| {
+                    Error::cli(format!("{ctx}.target: 1부터 시작하는 position 번호(예: 3 또는 \"3\") 또는 \"latest\"가 필요합니다"))
+                })?;
+                let body = get_str(o, "text", &ctx)?
+                    .ok_or_else(|| Error::cli(format!("{ctx}.text: 새 position 문장이 필요합니다")))?;
+                let expect_h = get_str_strict_nonempty(o, "expect_hash", &ctx)?;
+                let no_keep_detail = get_bool(o, "no_keep_detail", &ctx)?;
+                let id = g
+                    .resolve(&want)
+                    .ok_or_else(|| Error::cli(format!("{ctx}.question: `{want}`가 그래프에 없습니다")))?
+                    .to_string();
+                if g.records[&id].kind != "Question" {
+                    return Err(Error::cli(format!("{ctx}.question: `{id}`는 Question이 아닙니다 ({})", g.records[&id].kind)));
+                }
+                let am = amend_position(&mut g, &id, target, &body, expect_h.as_deref(), !no_keep_detail)
+                    .map_err(|e| Error::cli(format!("{ctx}: {}", e.msg)))?;
+                if am.changed {
+                    lines.push(format!("position #{} 수정함: `{id}` ({}, [{}])", am.num, am.at, am.new_hash));
+                } else {
+                    lines.push(format!("position #{} 변경 없음: `{id}` ({}, [{}])", am.num, am.at, am.new_hash));
+                }
+                let body_len = base::len(&am.new_text);
+                if am.changed && body_len > check::TEXT_MAX_CHARS {
+                    amend_warns.push(format!(
+                        "권고: `{id}` position이 {body_len}자입니다 ({}자 이하 권장, 핵심 결론을 첫 문장에 두세요)",
+                        check::TEXT_MAX_CHARS
+                    ));
+                }
+                // Amending wording is not a fresh review: never counted in `positioned_questions`.
+                // The same sentence touches nothing, as `position --amend` writes nothing then.
+                if am.changed {
+                    compact_qs.insert(id.clone());
+                    touched_set.insert(id.clone());
+                    primary_candidates.push(id);
+                }
+            }
             other => {
                 return Err(Error::cli(format!(
-                    "{ctx}.op: 알 수 없는 연산 `{other}` (add, outcome, outcome_amend, set, position 중 하나)"
+                    "{ctx}.op: 알 수 없는 연산 `{other}` (add, outcome, outcome_amend, set, position, position_amend 중 하나)"
                 )));
             }
         }
     }
 
     g.reindex();
+    for qid in &compact_qs {
+        g.compact_position_covers(qid);
+    }
     let touched_ids: Vec<String> = touched_set.into_iter().collect();
     let problems = check::check(&g, Some(&touched_ids));
     if !problems.is_empty() {
@@ -1453,7 +1762,7 @@ pub fn execute(graph_path: &str, payload: &Value, dry_run: bool, in_conv: Option
         return Err(Error::cli(format!("apply 저장 거부 (변경 0건): {}", msgs.join("; "))));
     }
 
-    let mut warnings_out = Vec::new();
+    let mut warnings_out = amend_warns;
     let mut warn_check_ids: IndexSet<String> = touched_ids.iter().cloned().collect();
     warn_check_ids.extend(extra_warn_ids);
     for wid in &warn_check_ids {
@@ -1560,4 +1869,81 @@ pub fn execute(graph_path: &str, payload: &Value, dry_run: bool, in_conv: Option
         primary_id,
         after_hash,
     })
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    #[test]
+    fn lexical_parts_folds_dots_without_touching_the_disk() {
+        assert_eq!(lexical_parts("research/../runs/./a.png"), vec!["runs", "a.png"]);
+        assert_eq!(lexical_parts("../../escape.png"), vec!["..", "..", "escape.png"]);
+        assert_eq!(lexical_parts("a/../../b"), vec!["..", "b"]);
+    }
+
+    #[test]
+    fn own_place_paths_are_never_rewritten() {
+        for p in ["/abs/x.png", "\\\\share\\x.png", "C:\\figs\\x.png", "c:/figs/x.png", "~/x.png", "https://example.org/x.png"] {
+            assert!(names_own_place(p), "{p}");
+            assert_eq!(normalize_show_path(p, "/nowhere/research/graph.jsonl"), None);
+        }
+        assert!(!names_own_place("runs/x.png"));
+    }
+
+    #[test]
+    fn show_paths_move_to_the_project_root_only_when_the_file_is_there() {
+        let base = std::env::temp_dir().join(format!("rgraph-shows-{}", std::process::id()));
+        let _ = std::fs::remove_dir_all(&base);
+        let root = base.join("proj");
+        let gdir = root.join("research");
+        std::fs::create_dir_all(gdir.join("figs")).unwrap();
+        std::fs::create_dir_all(root.join("runs")).unwrap();
+        std::fs::create_dir_all(root.join("both")).unwrap();
+        std::fs::create_dir_all(gdir.join("both")).unwrap();
+        for f in ["research/figs/a.png", "runs/b.png", "both/c.png", "research/both/c.png"] {
+            std::fs::write(root.join(f), b"x").unwrap();
+        }
+        std::fs::write(base.join("outside.png"), b"x").unwrap();
+        let graph = gdir.join("graph.jsonl");
+        let gp = graph.to_str().unwrap();
+        // Graph-folder-relative only: rewritten to the root-relative form.
+        assert_eq!(normalize_show_path("figs/a.png", gp).as_deref(), Some("research/figs/a.png"));
+        assert_eq!(normalize_show_path("./figs/a.png", gp).as_deref(), Some("research/figs/a.png"));
+        // Legacy `../` spelling of a root file: lexically folded to the root form.
+        assert_eq!(normalize_show_path("../runs/b.png", gp).as_deref(), Some("runs/b.png"));
+        // Already root-relative, present in both places, missing everywhere: untouched.
+        assert_eq!(normalize_show_path("runs/b.png", gp), None);
+        assert_eq!(normalize_show_path("research/figs/a.png", gp), None);
+        assert_eq!(normalize_show_path("both/c.png", gp), None);
+        assert_eq!(normalize_show_path("figs/missing.png", gp), None);
+        // A path that leaves the project stays as written.
+        assert_eq!(normalize_show_path("../../outside.png", gp), None);
+
+        let mut shows = vec![
+            Show { dir: "supports".into(), path: "figs/a.png".into(), caption: "A.".into() },
+            Show { dir: "supports".into(), path: "figs/a.png".into(), caption: "Again.".into() },
+            Show { dir: "context".into(), path: "runs/b.png".into(), caption: "B.".into() },
+        ];
+        let notes = normalize_shows(&mut shows, gp);
+        assert_eq!(notes, vec!["참고: shows 경로를 프로젝트 루트 기준으로 정규화: `figs/a.png` → `research/figs/a.png`"]);
+        assert_eq!(shows[0].path, "research/figs/a.png");
+        assert_eq!(shows[1].path, "research/figs/a.png");
+        assert_eq!(shows[2].path, "runs/b.png");
+        let mut target = vec![Show { dir: "supports".into(), path: "research/figs/a.png".into(), caption: "A.".into() }];
+        push_shows(&mut target, shows);
+        assert_eq!(target.len(), 3, "the normalized duplicate lands once; a different caption is a different entry");
+        let _ = std::fs::remove_dir_all(&base);
+    }
+
+    #[test]
+    fn position_targets_are_latest_or_a_positive_number() {
+        assert_eq!(parse_position_target("latest"), Some(PositionTarget::Latest));
+        assert_eq!(parse_position_target(" LATEST "), Some(PositionTarget::Latest));
+        assert_eq!(parse_position_target("3"), Some(PositionTarget::Number(3)));
+        assert_eq!(parse_position_target("#12"), Some(PositionTarget::Number(12)));
+        for bad in ["0", "#0", "-1", "", "#", "1.5", "three", "새 문장", "3a"] {
+            assert_eq!(parse_position_target(bad), None, "{bad}");
+        }
+    }
 }

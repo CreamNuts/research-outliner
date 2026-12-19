@@ -4,6 +4,30 @@ All notable changes to the `research` plugin and `rgraph` CLI are documented in 
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.0.7] - 2026-12-19
+
+Focused on reading long graphs page by page, editing wording without stacking history, a single path contract for figures and refs, and keeping `covers` from growing with every position.
+
+### Added
+
+- **`rgraph find --offset N` paging**: Skips the first `N` matches (`N` ≥ 0; negative or non-integer values exit 1). `--json` now reports `total`, `offset`, `limit`, `shown`, `omitted` (`total − (offset + shown)`), `next_offset` (`null` on the last page) and `graph_hash` (the first 12 hex of the SHA-1 of the exact graph bytes read), so a caller can page without gaps and notice a write between pages. Text output keeps its first-page header, names the next page in its footer (`--offset {offset + rendered}`, following what fit the 9 KB budget rather than `--limit`), and explains an offset past the end (exit 0, no results). MCP `rgraph_find` accepts `offset` (integer ≥ 0; `null`, negative and non-integer values are refused).
+- **`rgraph position <q> --amend <N|latest> "…"`**: Rewrites only the wording of position `#N` in place. `at`, `ts`, `reviewed_*` and `covers` are kept, the old wording is archived in `detail` (`[at position #N 원문] …`) unless `--no-keep-detail`, and an amendment never counts as a review, so unreviewed outcomes stay pending. `latest` needs `--expect-hash` (≥ 4 hex of the `[hash8]` that `rgraph show <q> --full` prints) when the Question has more than one position; `--hold`, `--covers` and `--at` are refused with it. `rgraph apply` and MCP `rgraph_apply` gain the matching `position_amend` op (`question`, `target`, `text`, `expect_hash`, `no_keep_detail`).
+- **`rgraph set <id> --rm-ref P`** (repeatable, `set` only): Removes one exact `ref` entry (no comma split, no partial match); a value that is not there exits 1, writes nothing and lists up to 8 current refs. Removals run before `--ref` additions, so `--rm-ref "a,b" --ref "a,b"` splits a comma-joined entry. `rgraph apply` `set` gains `remove_ref` (a non-empty array of non-empty strings).
+- **CLI hints** for `rgraph question|claim|work|decision` (→ `rgraph add <kind>`), `rgraph decide` (→ `rgraph add decision`), `add` positional title/text (→ `--title "…" --text "…"`), `add --q` (→ `--under`), `add --hypothesis` (→ `--text`), `add`/`set`/`outcome --refs` (→ `--ref`), `find --type`/`--record-type` (→ `--kind`), `find --page`/`--skip` (→ `--offset`), `find --full` (→ `--json` / `rgraph show <id> --full`), and `set --remove-ref`/`--replace-ref`/`--clear-ref` (→ `--rm-ref`).
+
+### Changed
+
+- **`find --limit` above 200 is now an error** (exit 1, pointing to `--offset`) instead of being silently clamped to 200. `find --status` is validated case-insensitively against the statuses of the selected kinds (all kinds when `--kind` is omitted), so `--kind work --status open` exits 1 and lists the valid values.
+- **Compact `covers` on write**: Every write that touches a Question's positions (`position`, `position --hold`, `position --amend`, `apply` `position`/`position_amend`) keeps the full snapshot only on the latest position and stores in each earlier one just the entries it newly reviewed (an outcome first seen, or seen again with a different hash). Readers use only the latest position's `covers`, so the unreviewed set is unchanged and v0.0.6 graphs stay valid; compaction is idempotent and adds no new fields.
+- **`rgraph show` positions** now read `position #N [hash8]: at | text [검토: …]`: numbers stay absolute when older positions are elided, the review note lists only what that position newly reviewed (newest outcome first, at most 4 plus `외 N건`, without `@hash8`), and `--full` shows every entry with its hash.
+- **`shows` and `ref` paths are project-root-relative** (the graph folder's parent). `outcome`, `outcome --amend` and `apply` `outcome`/`outcome_amend` rewrite a legacy graph-folder-relative `shows` path to its root-relative form, with a `참고:` note, only when the file exists under the graph folder and not already at the root; absolute, `~`, URL, missing and project-escaping paths are kept as written. Rules, help, `apply --schema`, the import guide and `docs/graph-model.md` document the reader contract (`<root>/<path>` first, then `<graph_dir>/<path>`).
+- **Claim advisories name the command to run**: `check` and write warnings for an `open` Claim with linked evidence now end with the exact `rgraph set <id> --status …` command, and the folded summary appends the generic form. Linking evidence still never changes a Claim's status (`set --help` says so).
+- **Comma-joined `ref` advisory** now suggests `rgraph set <id> --rm-ref "<value>" --ref "<value>"`, and the long-position advisory suggests `position --amend <N>` instead of adding another position.
+
+### Fixed
+
+- **Antigravity write-gap pulse starvation**: Passive 2-hour / 15-turn CLI syntax refreshes and 8-hour rules refreshes no longer increment or reset the write-gap backoff counter (`sessions::write_gap` tracks only nudges that actually delivered the write-gap reminder, treating legacy `v0.0.6` `syntax: true` / `rules: true` log rows as non-gap refreshes). When a write-gap reminder coincides with a syntax or rules refresh, both the recording directive and the refresh are delivered together, and `현재 상태` now names up to three stuck `running` Work IDs with zero outcomes.
+
 ## [0.0.6] - 2026-12-14
 
 Comprehensive release combining storage/integrity hardening, decision-oriented reading (`brief` + `find` + sessionless `where` `frontier`), atomic batch transactions (`rgraph apply` + optional `rgraph mcp`), and backward-compatible provenance fields on `research-graph/v3`.

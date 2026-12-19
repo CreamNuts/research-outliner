@@ -48,7 +48,7 @@ pub enum New<'a> {
     Seen { input: Option<&'a str>, hash: Option<&'a str> },
     /// a write-gap reminder pulse (or periodic rules/syntax refresh); separate from `seen` so it
     /// never advances `since()` or masks external changes.
-    Nudge { rules: bool, syntax: bool },
+    Nudge { gap: bool, rules: bool, syntax: bool },
 }
 
 const KINDS: [&str; 8] = ["on", "joined", "off", "ended", "read", "write", "seen", "nudge"];
@@ -102,10 +102,13 @@ impl New<'_> {
                     m.insert("hash".into(), json!(h));
                 }
             }
-            New::Nudge { rules, syntax } => {
+            New::Nudge { gap, rules, syntax } => {
                 m.insert("rules".into(), json!(rules));
                 if *syntax {
                     m.insert("syntax".into(), json!(true));
+                }
+                if *gap != (!*rules && !*syntax) {
+                    m.insert("gap".into(), json!(gap));
                 }
             }
             New::Off | New::Ended => {}
@@ -125,6 +128,7 @@ pub struct Event {
     pub native: Option<Native>,
     pub input: Option<String>,
     pub hash: Option<String>,
+    pub gap: bool,
     pub rules: bool,
     pub syntax: bool,
 }
@@ -141,6 +145,9 @@ impl Event {
         let native = text("agent").and_then(|a| Agent::parse(&a)).zip(text("native")).and_then(|(a, id)| Native::new(a, &id));
         let rules = o.get("rules").and_then(Value::as_bool).unwrap_or(false);
         let syntax = o.get("syntax").and_then(Value::as_bool).unwrap_or(false);
+        // Legacy v0.0.6 logs omit `gap`: only plain nudges (`!rules && !syntax`) delivered the
+        // write-gap reminder, whereas passive syntax/rules refreshes did not.
+        let gap = o.get("gap").and_then(Value::as_bool).unwrap_or(!rules && !syntax);
         Some(Event {
             t: text("t").unwrap_or_default(),
             e: e.to_string(),
@@ -151,6 +158,7 @@ impl Event {
             native,
             input: text("input"),
             hash: text("hash"),
+            gap,
             rules,
             syntax,
         })
@@ -409,8 +417,10 @@ impl Session {
         };
         let last_write_or_on_t = base_idx.map(|i| self.events[i].t.as_str());
         let seen_since_write = tail.iter().filter(|e| e.e == "seen").count();
-        let nudges_since_write = tail.iter().filter(|e| e.e == "nudge").count();
-        let last_nudge_rel = tail.iter().rposition(|e| e.e == "nudge");
+        // Count only nudges that actually delivered the write-gap reminder (`e.gap`); passive
+        // syntax/rules refreshes must never reset the gap clock or escalate backoff.
+        let nudges_since_write = tail.iter().filter(|e| e.e == "nudge" && e.gap).count();
+        let last_nudge_rel = tail.iter().rposition(|e| e.e == "nudge" && e.gap);
         let after_nudge = match last_nudge_rel {
             Some(j) => &tail[j + 1..],
             None => tail,
@@ -548,4 +558,71 @@ pub fn active(caller: &Caller, reopen: bool) -> Result<Option<Active>> {
     append(&found.graph, &found.key, New::Joined { native })?;
     point(&Caller { native: Some(native.clone()), ..Caller::default() }, &found);
     Ok(Some(Active { session: load_session(&found.graph, &found.key), graph: found.graph, newcomer }))
+}
+
+#[cfg(test)]
+mod tests {
+    use super::*;
+
+    fn parse_lines(lines: &[&str]) -> Session {
+        Session {
+            key: Key::parse("t3:abc").unwrap(),
+            events: lines.iter().filter_map(|l| Event::parse(l)).collect(),
+        }
+    }
+
+    #[test]
+    fn passive_syntax_and_rules_nudges_never_starve_write_gap() {
+        // Legacy v0.0.6 lines (no `gap` field): syntax/rules refreshes parse as gap=false,
+        // plain `rules:false` parses as gap=true, and combined lines preserve explicit `gap:true`.
+        let s = parse_lines(&[
+            r#"{"t":"2026-12-01T00:00:00.000000+00:00","e":"on","question":"q1","graph":"/g"}"#,
+            r#"{"t":"2026-12-01T01:00:00.000000+00:00","e":"write","ids":["w1"]}"#,
+            r#"{"t":"2026-12-01T02:00:00.000000+00:00","e":"seen","input":"a"}"#,
+            r#"{"t":"2026-12-01T03:10:00.000000+00:00","e":"seen","input":"b"}"#,
+            r#"{"t":"2026-12-01T03:10:00.000000+00:00","e":"nudge","rules":false,"syntax":true}"#,
+            r#"{"t":"2026-12-01T05:20:00.000000+00:00","e":"seen","input":"c"}"#,
+            r#"{"t":"2026-12-01T05:20:00.000000+00:00","e":"nudge","rules":false,"syntax":true}"#,
+            r#"{"t":"2026-12-01T09:30:00.000000+00:00","e":"seen","input":"d"}"#,
+            r#"{"t":"2026-12-01T09:30:00.000000+00:00","e":"nudge","rules":true}"#,
+        ]);
+        let g = s.write_gap();
+        assert_eq!(g.nudges_since_write, 0);
+        assert_eq!(g.seen_since_write, 4);
+        assert_eq!(g.seen_since_nudge, 4);
+        assert_eq!(g.last_nudge_or_write_t, Some("2026-12-01T01:00:00.000000+00:00"));
+        assert_eq!(g.last_syntax_t, Some("2026-12-01T09:30:00.000000+00:00"));
+        assert_eq!(g.last_rules_t, Some("2026-12-01T09:30:00.000000+00:00"));
+
+        // Combined gap+syntax (`gap:true`) DOES count and reset the write-gap clock.
+        let s2 = parse_lines(&[
+            r#"{"t":"2026-12-01T01:00:00.000000+00:00","e":"write","ids":["w1"]}"#,
+            r#"{"t":"2026-12-01T02:00:00.000000+00:00","e":"nudge","rules":false}"#,
+            r#"{"t":"2026-12-01T04:00:00.000000+00:00","e":"nudge","rules":false,"syntax":true,"gap":true}"#,
+            r#"{"t":"2026-12-01T06:00:00.000000+00:00","e":"seen","input":"x"}"#,
+            r#"{"t":"2026-12-01T06:00:00.000000+00:00","e":"nudge","rules":false,"syntax":true}"#,
+        ]);
+        let g2 = s2.write_gap();
+        assert_eq!(g2.nudges_since_write, 2);
+        assert_eq!(g2.seen_since_nudge, 1);
+        assert_eq!(g2.last_nudge_or_write_t, Some("2026-12-01T04:00:00.000000+00:00"));
+    }
+
+    #[test]
+    fn nudge_serialization_preserves_gap_semantics() {
+        let cases = [
+            (true, false, false, false),
+            (false, false, true, false),
+            (false, true, false, false),
+            (true, false, true, true),
+            (true, true, false, true),
+        ];
+        for (gap, rules, syntax, expect_gap_key) in cases {
+            let raw = New::Nudge { gap, rules, syntax }.line();
+            let v: Value = serde_json::from_str(&raw).unwrap();
+            assert_eq!(v.get("gap").is_some(), expect_gap_key, "{raw}");
+            let ev = Event::parse(&raw).unwrap();
+            assert_eq!((ev.gap, ev.rules, ev.syntax), (gap, rules, syntax), "{raw}");
+        }
+    }
 }

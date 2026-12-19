@@ -274,7 +274,10 @@ fn warnings_opts(g: &Graph, ids: Option<&[String]>, check_title: bool, check_tex
         }
         for p in &r.refs {
             if looks_comma_joined_refs(p) {
-                out.push(w(format!("ref에 쉼표로 묶인 경로가 있음: `{p}` (경로마다 `--ref`를 따로 지정하세요)")));
+                out.push(w(format!(
+                    "ref에 쉼표로 묶인 경로가 있음: `{p}` — `rgraph set {} --rm-ref \"{p}\" --ref \"{p}\"`로 나누세요",
+                    r.id
+                )));
             }
         }
         if r.kind == "Claim" && !g.replaced_by.contains_key(&r.id) {
@@ -283,10 +286,16 @@ fn warnings_opts(g: &Graph, ids: Option<&[String]>, check_title: bool, check_tex
                 "supported" if sup == 0 => out.push(w("supported인데 supports bears가 없음".to_string())),
                 "weakened" | "refuted" if wk == 0 => out.push(w(format!("{}인데 weakens bears가 없음", r.status))),
                 "open" if sup > 0 || wk > 0 => {
+                    // Evidence never promotes a Claim by itself: the hint names the command to run.
                     let hint = match (sup > 0, wk > 0) {
-                        (true, false) => "supports 근거 있음 — 확정 시 `--status supported`",
-                        (false, true) => "weakens 근거 있음 — 하향 시 `--status weakened` 또는 `refuted`",
-                        _ => "supports·weakens 근거 있음 — 상태 갱신 검토",
+                        (true, false) => format!("supports 근거 있음 — 확정 시 `rgraph set {} --status supported`", r.id),
+                        (false, true) => {
+                            format!("weakens 근거 있음 — 하향 시 `rgraph set {} --status weakened` (또는 `refuted`)", r.id)
+                        }
+                        _ => format!(
+                            "supports·weakens 근거 있음 — 판단 후 `rgraph set {} --status <supported|weakened|refuted>`",
+                            r.id
+                        ),
                     };
                     out.push(w(format!("open인데 {hint}")));
                 }
@@ -323,15 +332,18 @@ fn stale_newest_date(msg: &str) -> Option<&str> {
     Some(date)
 }
 
+const OPEN_CLAIM_CATEGORY: &str = "open Claim에 bears 근거 있음 (상태 갱신 검토)";
+const COMMA_REF_CATEGORY: &str = "ref에 쉼표로 묶인 경로";
+
 fn group_category(msg: &str) -> Option<&'static str> {
     if msg == "supported인데 supports bears가 없음" {
         Some("supported인데 supports bears가 없음")
     } else if msg.ends_with("인데 weakens bears가 없음") {
         Some("weakened/refuted인데 weakens bears가 없음")
     } else if msg.starts_with("open인데 ") && msg.contains("근거 있음") {
-        Some("open Claim에 bears 근거 있음 (상태 갱신 검토)")
+        Some(OPEN_CLAIM_CATEGORY)
     } else if msg.starts_with("ref에 쉼표로 묶인 경로가 있음:") {
-        Some("ref에 쉼표로 묶인 경로")
+        Some(COMMA_REF_CATEGORY)
     } else if msg.starts_with("최근 outcome이 ") && msg.contains("자입니다") {
         Some("최근 outcome 길이 초과(160자)")
     } else if msg.starts_with("최신 position이 ") && msg.contains("자입니다") {
@@ -440,8 +452,13 @@ pub fn render_warnings(g: &Graph, warns: &[Violation], all: bool) -> Vec<String>
                     ranked.sort();
                     let sample: Vec<String> = ranked.iter().take(3).map(|(_, _, id)| format!("`{id}`")).collect();
                     let more = list.len().saturating_sub(sample.len());
+                    let action = match cat {
+                        OPEN_CLAIM_CATEGORY => " — `rgraph set <id> --status <supported|weakened|refuted>`",
+                        COMMA_REF_CATEGORY => " — `rgraph set <id> --rm-ref \"<묶인 값>\" --ref \"<묶인 값>\"`",
+                        _ => "",
+                    };
                     out.push(format!(
-                        "권고: {cat} {}건: {} 외 {more}건 (--all로 전체 보기)",
+                        "권고: {cat} {}건: {} 외 {more}건 (--all로 전체 보기){action}",
                         list.len(),
                         sample.join(", ")
                     ));

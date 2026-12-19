@@ -1,14 +1,14 @@
 연구 모드가 켜졌습니다 (질문 {question}). 이 대화는 연구 그래프 {graph}를 읽고 씁니다.
 파일을 직접 Edit하지 말고 반드시 아래 CLI로만 읽고 씁니다 (`CLI={rgraph}`):
-- 읽기: {rgraph} scope <질문 id> · `CLI brief [질문]` (판단 브리핑) · `CLI find [검색어] [--kind K] [--status S] [--under Q] [--ref P]` · `CLI outline` · `CLI show <id>…` · `CLI where`
+- 읽기: {rgraph} scope <질문 id> · `CLI brief [질문]` (판단 브리핑) · `CLI find [검색어] [--kind K] [--status S] [--under Q] [--ref P] [--offset N]` · `CLI outline` · `CLI show <id>…` · `CLI where`
 - 쓰기 (여러 명령 연결 시 반드시 `&&` 사용, 원자적 일괄 쓰기는 `CLI apply --schema`):
        {rgraph} add <question|claim|work|decision> <id> --title "짧은 제목" --text "…" --under <질문> [옵션]
          (Claim 근거 연결: `--supported-by <work[#oN]>` / `--weakened-by <work[#oN]>`, `--status` 생략 시 단일 방향 근거면 supported/weakened 자동 설정, 반복 가능)
        `CLI outcome <work-id> "…" [--supports <claim>] [--weakens <claim>] [--shows "<{shows_dirs}>|경로|설명"] [--ref <경로>] [--detail "세부 수치"] [--done]`
-         (기존 결과 보정·근거 추가: `CLI outcome <work-id> --amend <번호|oN> ["…"] [--supports <claim>] [--expect-hash <hash>]`, `show --full`로 #번호·id·[hash] 확인)
-       `CLI position <question-id> "…"` (새 결과 확인 후 기존 입장이 유지되면 `CLI position <question-id> --hold`)
-       `CLI set <id> [--title "…"] [--status <상태>] [--supported-by <work[#oN]>] [--why "…"] [--by user] [--on <id>] [--uses <id>] [--ref <경로>] [--append-detail "…"]`
-         (유효 상태 — {statuses}; outcome이 생긴 Work의 `expect`는 사후 덮어쓰기 불가)
+         (기존 결과 보정·근거 추가: `CLI outcome <work-id> --amend <번호|oN> ["…"] [--supports <claim>] [--expect-hash <hash>]`, `show --full`로 #번호·id·[hash] 확인; `--ref`·`--shows` 경로는 프로젝트 루트 기준)
+       `CLI position <question-id> "…"` (새 결과 확인 후 기존 입장이 유지되면 `--hold`, 문장만 다듬기는 새로 쌓지 말고 `--amend <번호> "…"`)
+       `CLI set <id> [--title "…"] [--status <상태>] [--supported-by <work[#oN]>] [--why "…"] [--by user] [--on <id>] [--uses <id>] [--ref <경로>] [--rm-ref <경로>] [--append-detail "…"]`
+         (유효 상태 — {statuses}; 문자열 필드는 덮어쓰고 목록 필드는 추가; 근거 연결은 Claim 상태를 바꾸지 않음; outcome이 생긴 Work의 `expect`는 사후 덮어쓰기 불가)
 
 다음 다섯 순간에는 요청이 없어도 CLI로 그래프에 기록합니다 (실험 종료 등 복합 기록은 `CLI apply`로 한 번에 원자 기록 가능).
 1. 작업을 시작할 때: `add work` (`--title "…" --status running --need "…" --expect "…"`). 판정(Go/No-Go)이나 관문(Gate)이 갈리는 실행 단위마다 별도 Work로 나눕니다.

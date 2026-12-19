@@ -1,5 +1,7 @@
 //! Deterministic search & filter across `graph.jsonl` (`rgraph find` and MCP `rgraph_find`).
 //! Replaces ad-hoc Python/grep parsing of raw JSONL for reviewers and autonomous agents.
+//! Pages with `offset` + `limit` over a total order; `graph_hash` (JSON) is the fingerprint of the
+//! bytes searched, so a caller can tell when the graph changed between pages.
 
 use crate::base::{self, Error, Result};
 use crate::graph::{self, Graph, Record};
@@ -19,7 +21,11 @@ pub struct FindOpts {
     pub ref_substr: Option<String>,
     pub since: Option<String>,
     pub until: Option<String>,
+    /// 0 means `DEFAULT_LIMIT`; above `MAX_LIMIT` is an error, never a silent clamp, so a caller
+    /// paging with `offset += limit` cannot skip records.
     pub limit: usize,
+    /// Results to skip before the page (stable: the ranking ends on the unique graph line).
+    pub offset: usize,
 }
 
 pub struct Hit<'a> {
@@ -30,16 +36,48 @@ pub struct Hit<'a> {
 
 pub struct FindResult<'a> {
     pub total: usize,
+    pub offset: usize,
+    pub limit: usize,
     pub shown: Vec<Hit<'a>>,
+    /// Results after this page: `total - (offset + shown)`, saturating.
     pub omitted: usize,
+    /// Where the next page starts, while results remain after this one.
+    pub next_offset: Option<usize>,
 }
 
 fn validate_opts(g: &Graph, opts: &FindOpts) -> Result<Option<HashSet<String>>> {
+    if opts.limit > MAX_LIMIT {
+        return Err(Error::cli(format!(
+            "--limit은 1~{MAX_LIMIT} 범위여야 합니다 (`{}`) — 더 보려면 `--offset`으로 다음 페이지를 읽으세요",
+            opts.limit
+        )));
+    }
     for k in &opts.kinds {
         if graph::kind(k).is_none() {
             return Err(Error::cli(format!(
                 "--kind `{k}`가 잘못됨 (question, claim, work, decision 중 하나)"
             )));
+        }
+    }
+    let scope: Vec<&graph::Kind> = if opts.kinds.is_empty() {
+        graph::KINDS.iter().collect()
+    } else {
+        graph::KINDS.iter().filter(|k| opts.kinds.iter().any(|want| k.name.eq_ignore_ascii_case(want))).collect()
+    };
+    let mut valid: Vec<&str> = Vec::new();
+    for k in &scope {
+        for s in k.statuses {
+            if !valid.contains(s) {
+                valid.push(s);
+            }
+        }
+    }
+    for s in &opts.statuses {
+        let lower = s.to_lowercase();
+        if !valid.contains(&lower.as_str()) {
+            let names: Vec<String> = scope.iter().map(|k| k.name.to_lowercase()).collect();
+            let within = if opts.kinds.is_empty() { "전체 종류".to_string() } else { names.join(",") };
+            return Err(Error::cli(format!("--status `{s}`가 잘못됨 ({within}의 상태: {})", valid.join("|"))));
         }
     }
     if let Some(s) = opts.since.as_deref() {
@@ -201,7 +239,7 @@ pub fn query<'a>(g: &'a Graph, opts: &FindOpts) -> Result<FindResult<'a>> {
         .filter(|t| !t.is_empty())
         .collect();
 
-    let limit = if opts.limit == 0 { DEFAULT_LIMIT } else { opts.limit.min(MAX_LIMIT) };
+    let limit = if opts.limit == 0 { DEFAULT_LIMIT } else { opts.limit };
     let mut hits: Vec<Hit<'a>> = Vec::new();
     for r in g.records.values() {
         if !kinds_norm.is_empty() && !kinds_norm.contains(&r.kind) {
@@ -273,9 +311,11 @@ pub fn query<'a>(g: &'a Graph, opts: &FindOpts) -> Result<FindResult<'a>> {
     });
 
     let total = hits.len();
-    let shown: Vec<Hit<'a>> = hits.into_iter().take(limit).collect();
-    let omitted = total.saturating_sub(shown.len());
-    Ok(FindResult { total, shown, omitted })
+    let offset = opts.offset;
+    let shown: Vec<Hit<'a>> = hits.into_iter().skip(offset).take(limit).collect();
+    let omitted = total.saturating_sub(offset.saturating_add(shown.len()));
+    let next_offset = (omitted > 0).then(|| offset + shown.len());
+    Ok(FindResult { total, offset, limit, shown, omitted, next_offset })
 }
 
 pub fn render_text(g: &Graph, res: &FindResult<'_>, opts: &FindOpts) -> String {
@@ -307,10 +347,31 @@ pub fn render_text(g: &Graph, res: &FindResult<'_>, opts: &FindOpts) -> String {
     if res.total == 0 {
         return format!("검색 결과 없음 ({scope_desc})");
     }
+    if res.offset >= res.total {
+        return format!(
+            "검색 결과 {}건 — `--offset {}`이 결과 끝을 넘어 표시할 항목이 없습니다 ({scope_desc}; 유효 범위 0~{}, 처음부터는 `--offset 0`)",
+            res.total,
+            res.offset,
+            res.total - 1
+        );
+    }
 
+    let header = |rendered: usize| {
+        if res.offset == 0 {
+            format!("검색 결과 {}건 중 {rendered}건 표시 ({scope_desc}):", res.total)
+        } else {
+            format!("검색 결과 {}건 중 {rendered}건 표시 ({}번째부터, {scope_desc}):", res.total, res.offset + 1)
+        }
+    };
+    let footer = |hidden: usize, next: usize| {
+        format!("… {hidden}건 더 — 다음 페이지는 `--offset {next}` (조건을 좁히거나 `rgraph show <id>`로 확인하세요)")
+    };
     let mut entry_lines: Vec<String> = Vec::new();
     let mut rendered_hits = 0usize;
-    let reserve_head_and_footer = size(&format!("검색 결과 {}건 중 {}건 표시 ({scope_desc}):\n", res.total, res.total)) + 110;
+    // Worst-case header and footer (largest counts) stay reserved, so the final clamp never cuts the
+    // `--offset` line a caller pages with.
+    let reserve_head_and_footer =
+        size(&header(res.total)) + 1 + size(&footer(res.total, res.offset.saturating_add(res.total))) + 1 + 16;
     let mut body_bytes = 0usize;
 
     for hit in &res.shown {
@@ -361,13 +422,13 @@ pub fn render_text(g: &Graph, res: &FindResult<'_>, opts: &FindOpts) -> String {
         rendered_hits += 1;
     }
 
-    let head = format!("검색 결과 {}건 중 {rendered_hits}건 표시 ({scope_desc}):", res.total);
     let mut out_lines = Vec::with_capacity(entry_lines.len() + 2);
-    out_lines.push(head);
+    out_lines.push(header(rendered_hits));
     out_lines.extend(entry_lines);
-    let hidden = res.total.saturating_sub(rendered_hits);
+    // Paging follows what was rendered, not `res.shown`: the byte budget may print fewer than `limit`.
+    let hidden = res.total.saturating_sub(res.offset.saturating_add(rendered_hits));
     if hidden > 0 {
-        out_lines.push(format!("… {hidden}건 더 — 조건을 좁히거나 `--limit` / `rgraph show <id>`로 확인하세요."));
+        out_lines.push(footer(hidden, res.offset + rendered_hits));
     } else {
         out_lines.push("상세 확인: `rgraph show <id>`".to_string());
     }
@@ -423,8 +484,12 @@ pub fn render_json(g: &Graph, res: &FindResult<'_>) -> Value {
         .collect();
     json!({
         "total": res.total,
+        "offset": res.offset,
+        "limit": res.limit,
         "shown": res.shown.len(),
         "omitted": res.omitted,
+        "next_offset": res.next_offset,
+        "graph_hash": g.fingerprint,
         "results": items,
     })
 }

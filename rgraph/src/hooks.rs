@@ -231,7 +231,8 @@ fn changes(a: &Active, g: &Graph, cur_hash: Option<&str>) -> Vec<String> {
 /// Write-gap reminder pulse (with exponential backoff), lightweight Antigravity CLI syntax refresh
 /// (every ~2h or 15 turns, preventing post-compaction flag amnesia without 9 KB map spam), and
 /// periodic full rules+map refresh (every 8h). Never fires on newcomer or mode-off turns.
-fn maybe_pulse(a: &Active, g: &Graph, agent: Agent, rgraph: &str, max_budget: usize) -> Option<(String, bool, bool)> {
+/// Returns `(message, is_gap, is_rules, is_syntax)`.
+fn maybe_pulse(a: &Active, g: &Graph, agent: Agent, rgraph: &str, max_budget: usize) -> Option<(String, bool, bool, bool)> {
     let gap = a.session.write_gap();
     let seen_since_write = gap.seen_since_write + 1;
     let seen_since_nudge = gap.seen_since_nudge + 1;
@@ -240,6 +241,7 @@ fn maybe_pulse(a: &Active, g: &Graph, agent: Agent, rgraph: &str, max_budget: us
     let shift = gap.nudges_since_write.min(2);
     let turn_due = seen_since_nudge >= (PULSE_BASE_TURNS << shift);
     let hour_due = hours_since_nudge.is_finite() && hours_since_nudge >= PULSE_BASE_HOURS * ((1usize << shift) as f64);
+    let gap_due = turn_due || hour_due;
 
     let agy_rules_due = agent == Agent::Antigravity && {
         let hrs = base::minutes_since(gap.last_rules_t) / 60.0;
@@ -251,7 +253,7 @@ fn maybe_pulse(a: &Active, g: &Graph, agent: Agent, rgraph: &str, max_budget: us
             || gap.seen_since_syntax + 1 >= AGY_SYNTAX_REFRESH_TURNS
     };
 
-    if !turn_due && !hour_due && !agy_rules_due && !agy_syntax_due {
+    if !gap_due && !agy_rules_due && !agy_syntax_due {
         return None;
     }
 
@@ -271,7 +273,7 @@ fn maybe_pulse(a: &Active, g: &Graph, agent: Agent, rgraph: &str, max_budget: us
     };
 
     // Concise status summary from touched branches (status content only — never a trigger).
-    let mut running_no_out = 0usize;
+    let mut running_no_out: Vec<String> = Vec::new();
     let mut stale_open = 0usize;
     for qid in &focus.touched {
         if let Some(q) = g.get(qid).filter(|r| r.kind == "Question" && r.status == "open") {
@@ -282,12 +284,15 @@ fn maybe_pulse(a: &Active, g: &Graph, agent: Agent, rgraph: &str, max_budget: us
     }
     for wid in a.session.ids("write") {
         if g.get(&wid).is_some_and(|r| r.kind == "Work" && r.status == "running" && r.outcomes.is_empty()) {
-            running_no_out += 1;
+            running_no_out.push(wid);
         }
     }
     let mut status_bits = Vec::new();
-    if running_no_out > 0 {
-        status_bits.push(format!("진행 중 작업(결과 없음) {running_no_out}건"));
+    if !running_no_out.is_empty() {
+        let shown: Vec<String> = running_no_out.iter().take(3).map(|id| format!("`{id}`")).collect();
+        let extra = running_no_out.len().saturating_sub(shown.len());
+        let tail = if extra > 0 { format!(" 외 {extra}건") } else { String::new() };
+        status_bits.push(format!("진행 중 작업(결과 없음) {}건 ({}{tail})", running_no_out.len(), shown.join(", ")));
     }
     if stale_open > 0 {
         status_bits.push(format!("입장 갱신 필요 {stale_open}건"));
@@ -297,12 +302,19 @@ fn maybe_pulse(a: &Active, g: &Graph, agent: Agent, rgraph: &str, max_budget: us
     } else {
         format!("\n현재 상태: {}", status_bits.join(" · "))
     };
+    let gap_action = format!(
+        "새 실험·결과·판단·결정이 생겼으면 {rgraph} CLI(`add work` · `outcome` · `position` · `add decision` · `apply`)로 기록하고, 단순 탐색·질문이면 무시하세요 (전체 규칙: {rgraph} rules)."
+    );
 
     if agy_rules_due {
-        let header = format!(
+        let mut header = format!(
             "연구 모드 주기 갱신 ({focus_label}, 대화 {}): 마지막 그래프 기록 이후 {seen_since_write}턴{hrs_str} 경과.{status_line}",
             a.session.key.short()
         );
+        if gap_due {
+            header.push('\n');
+            header.push_str(&gap_action);
+        }
         let avail = max_budget.saturating_sub(size(&header) + 2);
         let rules_only = rules_compact(rgraph, &a.graph, primary_id, &a.session.key.short());
         let body = if avail >= size(&rules_only) + 900 {
@@ -310,25 +322,34 @@ fn maybe_pulse(a: &Active, g: &Graph, agent: Agent, rgraph: &str, max_budget: us
         } else {
             rules_only
         };
-        return Some((format!("{header}\n\n{body}"), true, false));
+        return Some((format!("{header}\n\n{body}"), gap_due, true, false));
     }
 
     if agy_syntax_due {
-        let msg = format!(
-            "연구 CLI 문법 리마인드 ({focus_label}, 대화 {}): `CLI={rgraph}` (그래프 `{}`){status_line}\n\
-             - 읽기: `CLI brief [질문]` · `CLI find <키워드>` · `CLI scope <질문>` · `CLI show <id>`\n\
-             - 쓰기(`&&` 연결): `CLI add <question|claim|work|decision> <id> --title \"…\" --text \"…\" --under <질문>` · `CLI outcome <work> \"…\" [--supports C] [--done]` · `CLI position <질문> \"…\"` (또는 `--hold`) · `CLI set <id> [--status S] [--supported-by W]` · 일괄 `CLI apply --schema`",
-            a.session.key.short(),
-            a.graph
-        );
-        return Some((msg, false, true));
+        let cheat = "- 읽기: `CLI brief [질문]` · `CLI find <키워드>` · `CLI scope <질문>` · `CLI show <id>`\n\
+             - 쓰기(`&&` 연결): `CLI add <question|claim|work|decision> <id> --title \"…\" --text \"…\" --under <질문>` · `CLI outcome <work> \"…\" [--supports C] [--done]` · `CLI position <질문> \"…\"` (`--hold`, 수정 `--amend <번호> \"…\"`) · `CLI set <id> [--status S] [--rm-ref P]` · 일괄 `CLI apply --schema`";
+        let msg = if gap_due {
+            format!(
+                "연구 모드 켜짐 · CLI 문법 리마인드 ({focus_label}, 대화 {}): 마지막 그래프 기록 이후 {seen_since_write}턴{hrs_str} 경과.{status_line}\n\
+                 새 실험·결과·판단·결정이 생겼으면 `CLI={rgraph}`(그래프 `{}`)로 기록하고, 단순 탐색·질문이면 무시하세요.\n{cheat}",
+                a.session.key.short(),
+                a.graph
+            )
+        } else {
+            format!(
+                "연구 CLI 문법 리마인드 ({focus_label}, 대화 {}): `CLI={rgraph}` (그래프 `{}`){status_line}\n{cheat}",
+                a.session.key.short(),
+                a.graph
+            )
+        };
+        return Some((msg, gap_due, false, true));
     }
 
     let msg = format!(
-        "연구 모드 켜짐 ({focus_label}, 대화 {}): 마지막 그래프 기록 이후 {seen_since_write}턴{hrs_str} 경과.{status_line}\n새 실험·결과·판단·결정이 생겼으면 {rgraph} CLI(`add work` · `outcome` · `position` · `add decision` · `apply`)로 기록하고, 단순 탐색·질문이면 무시하세요 (전체 규칙: {rgraph} rules).",
+        "연구 모드 켜짐 ({focus_label}, 대화 {}): 마지막 그래프 기록 이후 {seen_since_write}턴{hrs_str} 경과.{status_line}\n{gap_action}",
         a.session.key.short()
     );
-    Some((msg, false, false))
+    Some((msg, true, false, false))
 }
 
 fn prompt(h: &Hook, input: Option<&str>, invocation_num: Option<u64>, rgraph: &str) -> Result<Option<String>> {
@@ -360,16 +381,16 @@ fn prompt(h: &Hook, input: Option<&str>, invocation_num: Option<u64>, rgraph: &s
     let changes_bytes = changes_block.as_deref().map_or(0, size);
 
     let mut parts = Vec::new();
-    let mut nudge_flags: Option<(bool, bool)> = None;
+    let mut nudge_flags: Option<(bool, bool, bool)> = None;
     if a.newcomer {
         let mode_budget = HOOK_BUDGET.saturating_sub(changes_bytes + if changes_bytes > 0 { 2 } else { 0 });
         parts.push(mode_with_budget(&a, &g, rgraph, mode_budget));
     } else {
         let pulse_budget = HOOK_BUDGET.saturating_sub(changes_bytes + if changes_bytes > 0 { 2 } else { 0 });
-        if let Some((pulse_msg, is_rules, is_syntax)) = maybe_pulse(&a, &g, h.agent, rgraph, pulse_budget) {
+        if let Some((pulse_msg, is_gap, is_rules, is_syntax)) = maybe_pulse(&a, &g, h.agent, rgraph, pulse_budget) {
             if size(&pulse_msg) + changes_bytes + if changes_bytes > 0 { 2 } else { 0 } <= HOOK_BUDGET {
                 parts.push(pulse_msg);
-                nudge_flags = Some((is_rules, is_syntax));
+                nudge_flags = Some((is_gap, is_rules, is_syntax));
             }
         }
     }
@@ -380,8 +401,8 @@ fn prompt(h: &Hook, input: Option<&str>, invocation_num: Option<u64>, rgraph: &s
         }
     }
     sessions::append(&a.graph, &a.session.key, New::Seen { input: hash.as_deref(), hash: cur_hash.as_deref() })?;
-    if let Some((is_rules, is_syntax)) = nudge_flags {
-        let _ = sessions::append(&a.graph, &a.session.key, New::Nudge { rules: is_rules, syntax: is_syntax });
+    if let Some((is_gap, is_rules, is_syntax)) = nudge_flags {
+        let _ = sessions::append(&a.graph, &a.session.key, New::Nudge { gap: is_gap, rules: is_rules, syntax: is_syntax });
     }
     let joined = (!parts.is_empty()).then(|| parts.join("\n\n"));
     Ok(joined.map(|t| {

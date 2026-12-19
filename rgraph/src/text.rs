@@ -1155,7 +1155,38 @@ pub fn project_brief(g: &Graph, others: &[String], budget: usize) -> String {
 
 const SHOW_MAX_HISTORY: usize = 6;
 
-fn format_record(r: &Record, full: bool) -> String {
+/// What one position newly reviewed, as `show` prints it: its `covers` delta against every earlier
+/// position (so full-snapshot legacy graphs and compacted ones read the same), newest outcome first
+/// (unresolved refs last). Default `show` drops `@hash8` and lists 4; `--full` keeps both.
+fn covers_note(g: &Graph, delta: &[(String, graph::CoverKey)], full: bool) -> String {
+    if delta.is_empty() {
+        return String::new();
+    }
+    let mut ranked: Vec<(Option<(&str, &str, usize, usize)>, usize, &str)> = delta
+        .iter()
+        .enumerate()
+        .map(|(n, (c, k))| {
+            let when = g.cover_outcome(k).map(|(w, idx, o)| (o.at.as_str(), o.ts.as_deref().unwrap_or(""), w.line, idx));
+            (when, n, c.as_str())
+        })
+        .collect();
+    ranked.sort_by(|a, b| match (&a.0, &b.0) {
+        (Some(x), Some(y)) => y.cmp(x).then(a.1.cmp(&b.1)),
+        (Some(_), None) => std::cmp::Ordering::Less,
+        (None, Some(_)) => std::cmp::Ordering::Greater,
+        (None, None) => a.1.cmp(&b.1),
+    });
+    let refs: Vec<&str> = ranked
+        .iter()
+        .map(|(_, _, c)| if full { *c } else { c.split_once('@').map_or(*c, |(t, _)| t) })
+        .collect();
+    let cap = if full { refs.len() } else { refs.len().min(4) };
+    let extra = refs.len() - cap;
+    let tail = if extra > 0 { format!(" 외 {extra}건") } else { String::new() };
+    format!(" [검토: {}{tail}]", refs[..cap].join(", "))
+}
+
+fn format_record(g: &Graph, r: &Record, full: bool) -> String {
     let mut lines = vec![format!("- **{} `{}`** [{}] ({})", r.kind, r.id, r.status, r.at)];
     if let Some(t) = r.title.as_deref().filter(|s| !s.is_empty()) {
         lines.push(format!("  - title: {t}"));
@@ -1171,14 +1202,13 @@ fn format_record(r: &Record, full: bool) -> String {
     if pos_skip > 0 {
         lines.push(format!("  - … 이전 position {pos_skip}건 생략 — rgraph show {} --full", r.id));
     }
-    for p in &r.positions[pos_skip..] {
+    // Deltas run over every position (the elided ones too), so numbers and deltas stay absolute.
+    let deltas = g.covers_deltas(&r.positions);
+    for (idx, (p, delta)) in r.positions.iter().zip(&deltas).enumerate().skip(pos_skip) {
         let rev = p.reviewed_at.as_deref().map_or(String::new(), |ra| format!(" (확인 {ra})"));
-        let cov = if p.covers.is_empty() {
-            String::new()
-        } else {
-            format!(" [검토: {}]", p.covers.iter().take(4).cloned().collect::<Vec<_>>().join(", "))
-        };
-        lines.push(format!("  - position: {}{rev} | {}{cov}", p.at, p.text));
+        let cov = covers_note(g, delta, full);
+        let h = graph::position_hash(p);
+        lines.push(format!("  - position #{} [{h}]: {}{rev} | {}{cov}", idx + 1, p.at, p.text));
     }
     if let Some(n) = &r.need {
         lines.push(format!("  - need: {n}"));
@@ -1252,7 +1282,7 @@ pub fn show(g: &Graph, ids: &[String], full: bool) -> (String, Vec<String>) {
             out.push(format!("`{want}`는 `{}`에 합쳐졌습니다 (was).", r.id));
         }
         shown.push(r.id.clone());
-        out.push(format_record(r, full));
+        out.push(format_record(g, r, full));
         let out_skip = if full { 0 } else { r.outcomes.len().saturating_sub(SHOW_MAX_HISTORY) };
         let mut linked: IndexSet<&str> = IndexSet::new();
         for id in r.under.iter().map(String::as_str)

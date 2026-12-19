@@ -148,10 +148,26 @@ impl StaleReason {
     }
 }
 
+fn dated_hash(at: &str, text: &str) -> String {
+    base::sha1_hex(format!("{at}|{text}").as_bytes())[..8].to_string()
+}
+
 /// Short deterministic fingerprint of one outcome's `(at, text)` for optimistic `--amend` checks.
 pub fn outcome_hash(o: &Outcome) -> String {
-    let raw = format!("{}|{}", o.at, o.text);
-    base::sha1_hex(raw.as_bytes())[..8].to_string()
+    dated_hash(&o.at, &o.text)
+}
+
+/// Short deterministic fingerprint of one position's `(at, text)` (`position --amend --expect-hash`).
+pub fn position_hash(p: &Dated) -> String {
+    dated_hash(&p.at, &p.text)
+}
+
+/// What one `covers` entry points at: a resolved `(Work id, outcome index)`, or the raw
+/// `work#outcome` text when it no longer resolves (so aliases `w#o2`, `w#2` and `was` names agree).
+#[derive(Clone, Debug, PartialEq, Eq, Hash)]
+pub enum CoverKey {
+    Outcome(String, usize),
+    Raw(String),
 }
 
 /// Short SHA-1 fingerprint of a `graph.jsonl` file on disk (detects external / git / draft edits).
@@ -602,6 +618,8 @@ pub struct Graph {
     pub path: String,
     pub schema: String,
     pub project: String,
+    /// 12-hex SHA-1 of the exact bytes `load` parsed (empty for graphs built in memory).
+    pub fingerprint: String,
     pub records: IndexMap<String, Record>,
     pub duplicates: Vec<Record>,
     pub bad_lines: Vec<(usize, String)>,
@@ -618,6 +636,7 @@ impl Graph {
             path: path.to_string(),
             schema,
             project,
+            fingerprint: String::new(),
             records,
             duplicates,
             bad_lines,
@@ -818,6 +837,70 @@ impl Graph {
             }
         }
         out
+    }
+
+    /// Splits one `covers` entry into the outcome it points at ([`CoverKey`]) and its stored
+    /// `@hash8` (empty when unhashed). The hash is the one written, never recomputed.
+    pub fn cover_key(&self, entry: &str) -> (CoverKey, String) {
+        let (target, hash) = entry.split_once('@').unwrap_or((entry, ""));
+        let key = target
+            .split_once('#')
+            .and_then(|(w, o)| {
+                let wid = self.resolve(base::strip(w))?;
+                let idx = self.records.get(wid).filter(|r| r.kind == "Work")?.find_outcome_index(o)?;
+                Some(CoverKey::Outcome(wid.to_string(), idx))
+            })
+            .unwrap_or_else(|| CoverKey::Raw(target.to_string()));
+        (key, hash.to_string())
+    }
+
+    /// The Work outcome a [`CoverKey`] points at, while it still resolves.
+    pub fn cover_outcome(&self, key: &CoverKey) -> Option<(&Record, usize, &Outcome)> {
+        match key {
+            CoverKey::Outcome(wid, idx) => {
+                let w = self.records.get(wid)?;
+                w.outcomes.get(*idx).map(|o| (w, *idx, o))
+            }
+            CoverKey::Raw(_) => None,
+        }
+    }
+
+    /// Each position's `covers` delta, oldest first: the entries whose `(target, @hash8)` differs
+    /// from what the positions before it (and the entries before it) last recorded for that target.
+    /// Compared and recorded entry by entry, so a delta's delta is itself and the running record
+    /// of what is covered ends the same whether `covers` hold full snapshots or deltas.
+    pub fn covers_deltas(&self, positions: &[Dated]) -> Vec<Vec<(String, CoverKey)>> {
+        let mut seen: HashMap<CoverKey, String> = HashMap::new();
+        positions
+            .iter()
+            .map(|p| {
+                let mut delta = Vec::new();
+                for c in &p.covers {
+                    let (k, h) = self.cover_key(c);
+                    if seen.get(&k) != Some(&h) {
+                        delta.push((c.clone(), k.clone()));
+                    }
+                    seen.insert(k, h);
+                }
+                delta
+            })
+            .collect()
+    }
+
+    /// Writer-side compaction: every position of Question `qid` but the last keeps only its
+    /// `covers` delta; the last keeps its full snapshot (the only one `unreviewed_direct_outcomes`
+    /// reads). Idempotent.
+    pub fn compact_position_covers(&mut self, qid: &str) {
+        let Some(rec) = self.records.get(qid) else { return };
+        let len = rec.positions.len();
+        if len < 2 {
+            return;
+        }
+        let deltas = self.covers_deltas(&rec.positions);
+        let rec = self.records.get_mut(qid).expect("record looked up above");
+        for (p, d) in rec.positions.iter_mut().zip(deltas).take(len - 1) {
+            p.covers = d.into_iter().map(|(c, _)| c).collect();
+        }
     }
 
     /// Direct Work outcomes under `q` that are unreviewed: either newer than `q`'s latest position
@@ -1055,8 +1138,12 @@ pub fn parse(text: &str, path: &str) -> Graph {
 
 /// Read a v3 `graph.jsonl`, refusing anything that does not declare `research-graph/v3`.
 pub fn load(path: &str) -> Result<Graph> {
-    let text = base::read_text(Path::new(path)).map_err(|e| Error::os(&e, Path::new(path)))?;
-    let g = parse(&text, path);
+    let p = Path::new(path);
+    let bytes = fs::read(p).map_err(|e| Error::os(&e, p))?;
+    let fingerprint = base::sha1_hex(&bytes)[..12].to_string();
+    let text = base::decode_text(bytes).map_err(|e| Error::os(&e, p))?;
+    let mut g = parse(&text, path);
+    g.fingerprint = fingerprint;
     if g.schema != SCHEMA {
         let got = if g.schema.is_empty() { "없음" } else { &g.schema };
         return Err(Error::graph(format!("{path}의 schema가 `{SCHEMA}`가 아닙니다 ({got}). 새 그래프는 `rgraph init`으로 만듭니다.")));
@@ -1188,6 +1275,48 @@ mod tests {
         let gb = parse(broken, "graph.jsonl");
         assert_eq!(gb.bad_lines.len(), 1);
         assert!(gb.ensure_clean().is_err());
+    }
+
+    fn unreviewed_refs(g: &Graph, qid: &str) -> Vec<(String, usize)> {
+        g.unreviewed_direct_outcomes(&g.records[qid]).into_iter().map(|(w, i, _)| (w.id.clone(), i)).collect()
+    }
+
+    #[test]
+    fn covers_compaction_is_idempotent_and_never_moves_the_unreviewed_set() {
+        // Full snapshots, a `#N` spelling of an `oN` outcome with another hash, a `was` alias and an
+        // unresolvable ref: the hard cases for "compare then record, entry by entry".
+        let text = concat!(
+            "{\"schema\": \"research-graph/v3\", \"project\": \"cov\"}\n",
+            "{\"kind\": \"Question\", \"id\": \"q1\", \"text\": \"Q?\", \"status\": \"open\", \"at\": \"2026-11-01\", \"positions\": [",
+            "{\"at\": \"2026-11-02\", \"text\": \"P1\", \"covers\": [\"w1#o1@aaaa1111\"]},",
+            "{\"at\": \"2026-11-03\", \"text\": \"P2\", \"covers\": [\"w1#o1@aaaa1111\", \"w1#1@bbbb2222\", \"w1#o2@cccc3333\", \"gone#o9@dddd4444\"]},",
+            "{\"at\": \"2026-11-04\", \"text\": \"P3\", \"covers\": [\"w1#1@bbbb2222\", \"old-w#o2@cccc3333\", \"gone#o9@dddd4444\"]},",
+            "{\"at\": \"2026-11-05\", \"text\": \"P4\", \"covers\": [\"w1#o1@aaaa1111\", \"w1#o2@cccc3333\"]}]}\n",
+            "{\"kind\": \"Work\", \"id\": \"w1\", \"text\": \"Run.\", \"status\": \"done\", \"at\": \"2026-11-01\", \"under\": \"q1\", \"was\": [\"old-w\"], \"outcomes\": [",
+            "{\"id\": \"o1\", \"at\": \"2026-11-02\", \"text\": \"A.\"}, {\"id\": \"o2\", \"at\": \"2026-11-06\", \"text\": \"B.\"}]}\n",
+        );
+        let mut g = parse(text, "graph.jsonl");
+        let original = g.records["q1"].positions.clone();
+        let before = unreviewed_refs(&g, "q1");
+        let shown_before = g.covers_deltas(&original);
+
+        g.compact_position_covers("q1");
+        let once = g.records["q1"].positions.clone();
+        assert_eq!(once[0].covers, vec!["w1#o1@aaaa1111"]);
+        assert_eq!(once[1].covers, vec!["w1#1@bbbb2222", "w1#o2@cccc3333", "gone#o9@dddd4444"]);
+        assert!(once[2].covers.is_empty(), "{:?}", once[2].covers);
+        assert_eq!(once[3].covers, original[3].covers, "the latest position keeps its full snapshot");
+        assert_eq!(unreviewed_refs(&g, "q1"), before);
+        assert_eq!(g.covers_deltas(&once), shown_before, "show renders the same deltas from either form");
+
+        g.compact_position_covers("q1");
+        assert_eq!(g.records["q1"].positions, once, "compaction is idempotent");
+    }
+
+    #[test]
+    fn position_hash_is_sha1_of_at_and_text() {
+        let p = Dated::new("2026-12-01".into(), None, "입장.".into(), Vec::new());
+        assert_eq!(position_hash(&p), base::sha1_hex("2026-12-01|입장.".as_bytes())[..8]);
     }
 
     #[test]

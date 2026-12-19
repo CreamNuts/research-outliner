@@ -179,7 +179,11 @@ fn universal_newlines(s: String) -> String {
 /// A text file: strict UTF-8, `\r\n` and `\r` read as `\n`. A decoding failure is an
 /// `InvalidData` error naming the byte and its position.
 pub fn read_text(path: &Path) -> io::Result<String> {
-    let bytes = fs::read(path)?;
+    decode_text(fs::read(path)?)
+}
+
+/// [`read_text`] on bytes already read (so a caller can fingerprint exactly what it parsed).
+pub fn decode_text(bytes: Vec<u8>) -> io::Result<String> {
     match String::from_utf8(bytes) {
         Ok(s) => Ok(universal_newlines(s)),
         Err(e) => {

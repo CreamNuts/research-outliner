@@ -42,7 +42,8 @@ without opening run logs.
 - **A Claim** is a belief the project actually asserted and acted on. Set its status (`open`, `supported`,
   `weakened`, `refuted`) consistent with the `bears` links on outcomes pointing to it.
 - **Figures go in `shows` (inside the relevant `outcome`) only if the file exists.** Use a path relative to the
-  graph's directory, and add a short `caption` saying what to look at.
+  project root (the graph folder's parent, e.g. `research/figs/err.png` or `runs/a/plot.png`), the same as `ref`,
+  and add a short `caption` saying what to look at.
 - When sources disagree, the later dated source wins. Note the earlier claim in `detail`.
 
 ## JSONL v3 fragment format (`research-graph/v3`)

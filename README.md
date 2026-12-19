@@ -93,12 +93,12 @@ codex plugin add research@rgraph
 | `rgraph init <root-id> --title "…" --text "…" --project <name>` | Initialize `research/graph.jsonl` |
 | `rgraph on [q]` / `rgraph off` / `rgraph rules` | Toggle research mode or print rules read-only |
 | `rgraph outline` / `scope <q>` / `show <id>…` / `brief [q]` | Tree map, branch scope, record details (`#N [hash]`), and decision-oriented briefing |
-| `rgraph find [query] [--kind K] [--status S] [--under Q] [--ref P]` | Deterministic search & filter across `graph.jsonl` (text or `--json`) |
+| `rgraph find [query] [--kind K] [--status S] [--under Q] [--ref P] [--limit N] [--offset N]` | Deterministic search & filter across `graph.jsonl` (text or `--json` with `next_offset` paging and `graph_hash`) |
 | `rgraph where [--json [--compact]]` | Session compass JSON (hard `9 KB` compact / `20 KB` full; includes `frontier` when sessionless) |
 | `rgraph add <question\|claim\|work\|decision> <id> …` | Add a validated record (`--supported-by w[#oN]` for Claim evidence) |
 | `rgraph outcome <work> "…" [--amend N\|oN --expect-hash H]` | Append (with stable outcome ID) or safely amend a dated outcome |
-| `rgraph position <question> "…"` / `--hold` | Update stance or confirm existing stance covers new outcomes without duplicating history |
-| `rgraph set <id> [--status S] [--append-detail "…"]` | Update fields or append notes non-destructively (blocks post-outcome `expect` mutation) |
+| `rgraph position <question> "…"` / `--hold` / `--amend N\|latest "…"` | Update stance, confirm existing stance covers new outcomes, or fix a position's wording in place (`#N [hash]` from `show --full`) |
+| `rgraph set <id> [--status S] [--append-detail "…"] [--rm-ref P]` | Overwrite text fields, append to list fields, remove one exact `ref` (blocks post-outcome `expect` mutation; never changes status by itself) |
 | `rgraph apply [--schema] [--dry-run] [file]` | Atomic multi-op batch transaction (single lock, `request_id` idempotency, `expect_hash` guard) |
 | `rgraph check [--all] [--ids a,b]` | Validate schema (cycles, malformed fields, exit 1) and grouped advisories |
 | `rgraph survey` / `splice` / `switch` / `setup [--apply]` / `mcp` | Import helpers (lock-verified draft switch), agent setup, optional stdio MCP server |
@@ -114,6 +114,8 @@ codex plugin add research@rgraph
 {"id":"data-q","kind":"Question","title":"Observation data source","text":"Which observation source is accurate enough to train on?","status":"open","at":"2026-11-02","under":"root-q","positions":[{"at":"2026-11-20","text":"Ground stations beat satellite readings by 2 °C across seasons."}]}
 {"id":"compare-sources","kind":"Work","title":"Compare observation sources","text":"Compare station and satellite temperatures against 2025 observations.","status":"done","at":"2026-11-12","under":"data-q","need":"Pick the training source.","expect":"Stations within 1.5 °C.","outcomes":[{"at":"2026-11-15","text":"Stations missed by 1.1 °C vs satellite 3.1 °C; winter gap doubled.","bears":[{"dir":"supports","claim":"stations-beat-satellite"}]}],"ref":["logs/compare.md"]}
 ```
+
+Relative `ref` and outcome `shows` paths are relative to the project root (the graph folder's parent); see [docs/graph-model.md](docs/graph-model.md) for the full path contract.
 
 </details>
 
