@@ -123,7 +123,7 @@ class ScopeTest(ProjectCase):
     def test_sections_of_a_small_question(self):
         k = self.turn_on(SID)
         text = self.rgraph("scope", "data-q", session=SID).stdout
-        for part in ("## 질문 `data-q` [open]", "현재 입장 (2026-11-20)", "이전 입장 1개", "### 사용자 결정 대기",
+        for part in ("## 질문 `data-q` [open]", "현재 입장 (2026-11-20)", "### 이전 입장", "### 사용자 결정 대기",
                      "`buy-satellite-license`", "### 진행 중인 작업", "need: The north has few stations.",
                      "### 살아 있는 주장", "`stations-beat-satellite` [supported]", "(지지 1)",
                      "→ supports `stations-beat-satellite` [근거 1]", "### 최근 결정",
@@ -234,11 +234,290 @@ class ScopeTest(ProjectCase):
         self.assertIn("rgraph scope data-q", br)
 
 
+class BranchViewTest(ProjectCase):
+    def test_scope_shows_the_path_and_the_evidence_under_each_claim(self):
+        self.rgraph("add", "question", "winter-q", "--title", "겨울 오차", "--text", "겨울에도 관측소가 나은가?", "--under", "data-q")
+        self.rgraph("position", "root-q", "관측소 입력을 기본으로 예보한다.", "--at", "2026-12-10")
+        self.rgraph("add", "claim", "winter-holds", "--text", "겨울에도 관측소 오차가 더 작다.", "--under", "winter-q")
+        self.rgraph("add", "work", "w-up", "--text", "평지 비교.", "--under", "winter-q")
+        self.rgraph("outcome", "w-up", "평지에서는 오차가 절반이었다.", "--supports", "winter-holds", "--at", "2026-12-10")
+        self.rgraph("add", "work", "w-down", "--text", "산지 비교.", "--under", "winter-q")
+        self.rgraph("outcome", "w-down", "산지에서는 위성이 더 정확했다.", "--weakens", "winter-holds", "--at", "2026-12-11")
+        self.rgraph("add", "work", "w-loose", "--text", "센서 점검.", "--under", "winter-q")
+        self.rgraph("outcome", "w-loose", "센서 두 대가 멈춰 있었다.", "--at", "2026-12-12")
+        text = self.rgraph("scope", "winter-q").stdout
+        self.assertIn("상위: `root-q` > `data-q`", text)
+        self.assertNotIn("관측소 입력을 기본으로 예보한다.", text)
+        self.rgraph("add", "claim", "newer-claim", "--text", "센서는 매달 점검해야 한다.", "--under", "winter-q")
+        ordered = self.rgraph("scope", "winter-q").stdout
+        self.assertLess(ordered.index("- `winter-holds`"), ordered.index("- `newer-claim`"))
+        self.assertIn("(지지 1 · 약화 1) · 엇갈림", text)
+        self.assertIn("  반박 `w-down#o1` 2026-12-11: 산지에서는 위성이 더 정확했다.", text)
+        self.assertIn("  지지 `w-up#o1` 2026-12-10: 평지에서는 오차가 절반이었다.", text)
+
+        self.rgraph("set", "winter-holds", "--status", "refuted")
+        refuted = self.rgraph("scope", "winter-q").stdout.split("### 기각된 주장 (재시도 주의)")[1]
+        self.assertIn("  반박 `w-down#o1`", refuted)
+        self.assertNotIn("엇갈림", refuted)
+
+    def test_scope_names_only_linked_records_of_other_branches(self):
+        self.rgraph("add", "claim", "calm-days", "--text", "바람이 약한 날에는 차이가 없다.", "--under", "model-q")
+        self.rgraph("add", "claim", "windy-days", "--text", "바람이 센 날에만 차이가 난다.", "--under", "model-q")
+        self.rgraph("set", "stations-beat-satellite", "--uses", "calm-days")
+        linked = self.rgraph("scope", "data-q").stdout.split("### 연결된 다른 가지")[1]
+        self.assertIn("- `calm-days` [Claim open] 바람이 약한 날에는 차이가 없다. (연결: `stations-beat-satellite`)", linked)
+        self.assertNotIn("windy-days", linked)
+
+        self.rgraph("add", "decision", "buy-more", "--text", "관측소를 늘린다.", "--under", "model-q", "--on", "compare-sources",
+                    "--why", "북쪽이 비어 있다.")
+        self.rgraph("add", "claim", "refined", "--text", "관측소 우위는 평지에 한한다.", "--under", "model-q",
+                    "--replaces", "stations-beat-satellite:범위를 좁힘")
+        incoming = self.rgraph("scope", "data-q").stdout.split("### 연결된 다른 가지")[1]
+        self.assertIn("- `buy-more` [Decision made]", incoming)
+        self.assertIn("- `refined` [Claim open]", incoming)
+
+    def test_linked_works_show_results_and_decisions_on_the_question_come_first(self):
+        self.rgraph("outcome", "try-gbm", "트리 모델은 과적합으로 실패했다.", "--done")
+        self.rgraph("set", "stations-beat-satellite", "--uses", "try-gbm")
+        self.rgraph("add", "decision", "close-data", "--text", "자료 가지를 접을지 정한다.", "--under", "root-q", "--status", "pending",
+                    "--on", "data-q")
+        linked = self.rgraph("scope", "data-q").stdout.split("### 연결된 다른 가지")[1]
+        self.assertIn("- `try-gbm` [Work done] 결과: 트리 모델은 과적합으로 실패했다.", linked)
+        self.assertLess(linked.index("`close-data` [Decision pending]"), linked.index("- `try-gbm`"))
+
+    def test_a_deep_path_never_crowds_out_the_branch_itself(self):
+        parent = "data-q"
+        for i in range(6):
+            self.rgraph("add", "question", f"deep-{i}", "--title", f"깊은 질문 {i}", "--text", f"깊이 {i}의 질문인가?", "--under", parent)
+            self.rgraph("position", f"deep-{i}", f"깊이 {i}의 입장은 " + "관측 자료를 더 모아야 분명해진다는 것이다 " * 5)
+            parent = f"deep-{i}"
+        self.rgraph("add", "decision", "deep-choice", "--text", "센서를 바꿀지 정한다.", "--under", parent, "--status", "pending")
+        out = self.rgraph("on", parent, session=SID).stdout
+        self.assertLessEqual(size(out), 9000)
+        self.assertIn("현재 입장", out)
+        self.assertIn("`deep-choice`", out)
+        self.assertIn("깊은 질문 0 (`deep-0`)", out)
+        self.assertNotIn("여기서 자름", out)
+
+
+class LineOfWorkTest(ProjectCase):
+    def setUp(self):
+        super().setUp()
+        self.rgraph("add", "question", "snow-q", "--text", "눈이 오면 무엇이 달라지는가?", "--under", "root-q")
+
+    def work(self, wid: str, day: int, result: str, *extra: str, under: str = "snow-q") -> None:
+        at = f"2026-12-{day:02d}"
+        self.assertEqual(self.rgraph("add", "work", wid, "--text", f"{wid} 실행.", "--under", under, "--at", at, *extra).returncode, 0)
+        self.assertEqual(self.rgraph("outcome", wid, result, "--at", at, "--done").returncode, 0)
+
+    def section(self, title: str) -> str:
+        return self.rgraph("scope", "snow-q").stdout.split(f"### {title}")[1].split("\n\n")[0]
+
+    def test_scope_follows_the_newest_work_back_and_keeps_dead_ends_beside_it(self):
+        self.work("baseline", 1, "기준 오차는 3도였다.")
+        self.work("try-shield", 2, "가림막은 오차를 줄이지 못했다.", "--uses", "baseline")
+        self.work("try-heater", 3, "히터는 오차를 1도로 줄였다.", "--uses", "baseline")
+        self.work("tune-heater", 4, "온도를 낮춰도 유지됐다.", "--uses", "try-heater")
+        line = self.section("실험 흐름")
+        order = [line.index(f"`{w}`") for w in ("tune-heater", "try-heater", "baseline")]
+        self.assertEqual(order, sorted(order))
+        self.assertIn("기준 오차는 3도였다.", line)
+        self.assertNotIn("try-shield", line)
+        self.assertIn("`try-shield`: 가림막은 오차를 줄이지 못했다. ← `baseline`", self.section("최근 결과"))
+
+    def test_resuming_a_crowded_branch_shows_every_part_of_it(self):
+        self.rgraph("position", "snow-q", "히터 방식으로 간다.", "--at", "2026-12-01")
+        for i in range(12):
+            self.work(f"try-{i}", 2 + i, f"조건 {i}의 겨울 산간 구간에서 관측 오차가 기준보다 작아지는지 재 봤고 1.{i}도였다.",
+                      *(("--uses", f"try-{i - 1}") if i % 2 else ()))
+            self.rgraph("add", "claim", f"claim-{i}", "--under", "snow-q", "--status", "refuted" if i == 3 else "supported",
+                        "--text", f"겨울 산간 구간의 관측 오차는 조건 {i}을 바꿔도 기준보다 일관되게 작게 유지된다.")
+            self.rgraph("add", "question", f"other-{i}", "--under", "data-q",
+                        "--text", f"다른 가지에서 {i}번째 자료를 더하면 여름 해안 구간의 예측 오차가 눈에 띄게 줄어드는가?")
+        self.rgraph("add", "work", "run-now", "--text", "새 조건을 재고 있다.", "--under", "snow-q", "--status", "running",
+                    "--need", "다음 조건을 고른다.", "--expect", "1도 미만", "--uses", "try-11")
+        self.rgraph("add", "decision", "ask-budget", "--text", "예산을 늘릴까?", "--under", "snow-q", "--status", "pending")
+        for q in ("data-q", "root-q", "snow-q"):
+            self.turn_on(SID, q)
+        hook = self.hook("session-start", {"session_id": SID, "source": "compact"}).stdout
+        for out in (self.rgraph("on", session=SID).stdout, json.loads(hook)["hookSpecificOutput"]["additionalContext"]):
+            self.assertLessEqual(size(out), 9000)
+            for part in ("히터 방식으로 간다.", "`run-now`", "`ask-budget`", "`claim-3`", "### 실험 흐름", "### 최근 결과",
+                         "### 살아 있는 주장", "다른 가지에서 0번째 자료"):
+                self.assertIn(part, out)
+        self.assertRegex(out, "이 대화가 다룬 다른 질문: .*`data-q`")
+
+    def test_a_claim_or_decision_leads_back_to_the_work_behind_it(self):
+        self.work("try-heater", 1, "히터는 오차를 1도로 줄였다.")
+        self.rgraph("add", "claim", "heater-helps", "--text", "히터가 오차를 줄인다.", "--under", "snow-q", "--supported-by", "try-heater")
+        self.work("repeat-heater", 3, "다른 지역에서도 줄었다.", "--uses", "heater-helps")
+        self.rgraph("outcome", "repeat-heater", "산지에서도 줄었다.", "--supports", "heater-helps", "--at", "2026-12-03")
+        line = self.section("실험 흐름")
+        self.assertLess(line.index("`repeat-heater`"), line.index("`try-heater`"))
+
+        self.rgraph("add", "decision", "keep-heater", "--text", "히터를 기본으로 쓴다.", "--under", "snow-q", "--on", "repeat-heater",
+                    "--why", "두 번 확인했다.")
+        self.work("ship-heater", 5, "설치를 마쳤다.", "--uses", "keep-heater")
+        self.assertIn("`repeat-heater`", self.section("실험 흐름").split("`ship-heater`")[1])
+
+    def test_a_line_takes_one_step_into_another_branch_and_no_further(self):
+        self.work("far-origin", 1, "먼 가지의 첫 결과.", under="data-q")
+        self.work("far-result", 2, "먼 가지의 둘째 결과.", "--uses", "far-origin", under="data-q")
+        self.work("near-result", 3, "이 가지의 결과.", "--uses", "far-result")
+        out = self.rgraph("scope", "snow-q").stdout
+        self.assertIn("`far-result` [done, 2026-12-02] (다른 가지 `data-q`)", out)
+        self.assertNotIn("far-origin", out)
+
+    def test_a_wrong_link_can_be_taken_back(self):
+        self.work("baseline", 1, "기준 오차는 3도였다.")
+        self.work("try-heater", 2, "히터는 오차를 1도로 줄였다.", "--uses", "baseline")
+        self.rgraph("add", "claim", "heater-helps", "--text", "히터가 오차를 줄인다.", "--under", "snow-q", "--weakened-by", "try-heater")
+        flipped = self.rgraph("outcome", "try-heater", "--amend", "o1", "--unlink", "heater-helps", "--supports", "heater-helps")
+        self.assertEqual(flipped.returncode, 0, flipped.stderr)
+        self.assertIn("(지지 1)", self.rgraph("scope", "snow-q").stdout)
+        self.assertEqual(self.rgraph("set", "try-heater", "--rm-uses", "baseline").returncode, 0)
+        self.assertNotIn("실험 흐름", self.rgraph("scope", "snow-q").stdout)
+
+        before = Path(self.graph).read_text(encoding="utf-8")
+        for args in (("set", "try-heater", "--rm-uses", "baseline"), ("outcome", "try-heater", "--amend", "o1", "--unlink", "use-stations"),
+                     ("outcome", "try-heater", "새 결과.", "--unlink", "heater-helps")):
+            self.assertEqual(self.rgraph(*args).returncode, 1, args)
+        self.assertEqual(Path(self.graph).read_text(encoding="utf-8"), before)
+
+        ops = {"ops": [{"op": "outcome_amend", "work": "try-heater", "target": "o1", "unlink": ["heater-helps"]},
+                       {"op": "set", "id": "try-heater", "uses": ["baseline"]},
+                       {"op": "set", "id": "try-heater", "remove_uses": ["baseline"]}]}
+        applied = self.rgraph("apply", stdin=json.dumps(ops))
+        self.assertEqual(applied.returncode, 0, applied.stderr)
+        out = self.rgraph("scope", "snow-q").stdout
+        self.assertNotIn("(지지 1)", out)
+        self.assertNotIn("실험 흐름", out)
+
+    def test_the_named_work_comes_before_one_guessed_from_a_claim(self):
+        self.work("baseline", 1, "기준 오차는 3도였다.")
+        self.rgraph("add", "claim", "icing", "--text", "결빙이 원인이다.", "--under", "snow-q")
+        self.work("side-check", 2, "결빙은 드물었다.", "--uses", "baseline")
+        self.rgraph("outcome", "side-check", "--amend", "o1", "--weakens", "icing")
+        self.work("far-check", 2, "다른 가지 결과.", under="data-q")
+        self.work("next-step", 3, "히터가 통했다.", "--uses", "baseline", "--uses", "icing", "--uses", "far-check")
+        line = self.section("실험 흐름")
+        self.assertIn("`next-step` [done, 2026-12-03] · 함께 근거로: `icing`, `far-check`", line)
+        self.assertIn("- `baseline`", line)
+        self.assertNotIn("- `side-check`", line)
+
+    def test_a_newer_work_without_a_past_leaves_the_line_in_place(self):
+        self.work("baseline", 1, "기준 오차는 3도였다.")
+        self.work("try-heater", 2, "히터는 오차를 1도로 줄였다.", "--uses", "baseline")
+        self.work("clean-disk", 3, "디스크를 비웠다.")
+        self.assertIn("`try-heater`", self.section("실험 흐름"))
+        self.assertIn("`clean-disk`", self.section("최근 결과"))
+
+    def test_a_tried_work_shows_its_newest_outcome_and_the_verdict_before_it(self):
+        self.rgraph("add", "claim", "heater-helps", "--text", "히터가 오차를 줄인다.", "--under", "snow-q")
+        self.work("try-heater", 1, "히터는 오차를 1도로 줄였다.")
+        self.rgraph("outcome", "try-heater", "--amend", "o1", "--supports", "heater-helps")
+        self.rgraph("outcome", "try-heater", "평가 오류로 앞 결과는 무효다.", "--at", "2026-12-02")
+        tried = self.section("최근 결과")
+        self.assertIn("- 2026-12-02 `try-heater`: 평가 오류로 앞 결과는 무효다.", tried)
+        self.assertIn("  앞선 판정 2026-12-01: 히터는 오차를 1도로 줄였다. → supports `heater-helps`", tried)
+
+    def test_running_and_given_up_works_say_what_they_came_from(self):
+        self.work("baseline", 1, "기준 오차는 3도였다.")
+        self.rgraph("add", "work", "try-radar", "--text", "레이더를 붙인다.", "--under", "snow-q", "--status", "dropped", "--uses", "baseline",
+                    "--append-detail", "사용 허가를 받지 못해 중단.")
+        self.rgraph("add", "claim", "icing", "--text", "결빙이 원인이다.", "--under", "snow-q")
+        self.rgraph("add", "work", "try-heater", "--text", "히터를 켠다.", "--under", "snow-q", "--status", "running", "--uses", "icing")
+        tried = self.section("최근 결과")
+        self.assertRegex(tried, r"`try-radar` \[dropped, .*사용 허가를 받지 못해 중단\. ← `baseline`")
+        self.assertIn("  이어받음: `icing`", self.section("진행 중인 작업"))
+
+    def test_works_that_name_each_other_do_not_loop(self):
+        self.work("first", 1, "첫 결과.")
+        self.work("second", 2, "둘째 결과.", "--uses", "first")
+        self.rgraph("set", "first", "--uses", "second")
+        self.assertEqual(self.section("실험 흐름").count("\n- "), 2)
+
+    def test_a_new_work_that_names_nothing_is_offered_the_recent_ones(self):
+        first = self.rgraph("add", "work", "first", "--text", "첫 실행.", "--under", "snow-q").stdout
+        self.assertNotIn("이어받은 앞 기록 없음", first)
+        second = self.rgraph("add", "work", "second", "--text", "둘째 실행.", "--under", "snow-q").stdout
+        self.assertIn("  - `first` [planned]", second)
+        self.assertIn("rgraph set second --uses <id>", second)
+        self.assertNotIn("compare-sources", second)
+        linked = self.rgraph("add", "work", "third", "--text", "셋째 실행.", "--under", "snow-q", "--uses", "second").stdout
+        self.assertNotIn("이어받은 앞 기록 없음", linked)
+        ops = {"ops": [{"op": "add", "kind": "work", "id": "fourth", "text": "넷째 실행.", "under": "snow-q"}]}
+        self.assertIn("rgraph set fourth --uses <id>", self.rgraph("apply", stdin=json.dumps(ops)).stdout)
+
+
+class UnlinkedOutcomeTest(ProjectCase):
+    def setUp(self):
+        super().setUp()
+        self.rgraph("add", "question", "snow-q", "--text", "눈이 오면 무엇이 달라지는가?", "--under", "root-q")
+        self.rgraph("add", "work", "w-snow", "--text", "적설 구간의 센서를 비교한다.", "--under", "snow-q")
+
+    def claim(self, cid: str, text: str, under: str = "snow-q", *extra: str) -> None:
+        self.assertEqual(self.rgraph("add", "claim", cid, "--text", text, "--under", under, *extra).returncode, 0)
+
+    def test_an_unlinked_outcome_offers_the_closest_claims_of_its_own_question(self):
+        self.claim("heater-helps", "센서 히터를 켜면 적설 오차가 줄어든다.")
+        self.claim("budget-fine", "예산은 충분하다.")
+        self.claim("heater-dropped", "센서 히터는 적설 오차와 무관하다.", "snow-q", "--status", "refuted")
+        self.claim("heater-elsewhere", "센서 히터가 적설 오차를 줄인다.", "data-q")
+        out = self.rgraph("outcome", "w-snow", "센서의 히터를 켜도 적설 오차가 그대로였다.").stdout
+        self.assertIn("연결 없음:", out)
+        self.assertIn("  - `heater-helps` [open]", out)
+        self.assertIn("rgraph outcome w-snow --amend o1 --supports|--weakens <claim>", out)
+        for other in ("budget-fine", "heater-dropped", "heater-elsewhere"):
+            self.assertNotIn(other, out)
+
+        linked = self.rgraph("outcome", "w-snow", "다시 재도 같았다.", "--weakens", "heater-helps").stdout
+        self.assertNotIn("연결 없음", linked)
+
+    def test_an_outcome_no_claim_fits_is_recorded_without_a_prompt(self):
+        self.assertNotIn("연결 없음", self.rgraph("outcome", "w-snow", "적설 구간 오차는 2도였다.").stdout)
+
+    def test_the_claim_a_work_builds_on_is_offered_before_similar_ones(self):
+        self.claim("heater-helps", "센서 히터를 켜면 적설 오차가 줄어든다.")
+        self.claim("power-is-enough", "전력은 충분하다.")
+        self.rgraph("set", "w-snow", "--uses", "power-is-enough")
+        out = self.rgraph("outcome", "w-snow", "센서의 히터를 켜도 적설 오차가 그대로였다.").stdout
+        self.assertIn("  - `power-is-enough` [open]", out)
+        self.assertNotIn("heater-helps", out)
+
+    def test_one_shared_word_is_not_a_candidate(self):
+        self.claim("budget-grew", "예산이 충분했습니다.")
+        self.claim("sensors-fail", "센서는 자주 고장 납니다.")
+        self.claim("feed-doubles", "The feed of the north doubles in winter.")
+        for text in ("센서의 센서값을 쟀습니다.", "Clearing the cache freed most of the disk in one pass."):
+            self.assertNotIn("연결 없음", self.rgraph("outcome", "w-snow", text).stdout, text)
+
+    def test_apply_keeps_a_large_batch_short_and_a_dry_run_silent(self):
+        self.claim("heater-helps", "센서 히터를 켜면 적설 오차가 줄어든다.")
+        ops = json.dumps({"ops": [{"op": "outcome", "work": "w-snow", "text": f"센서 히터 측정 {i}번은 {i}도였다."} for i in range(20)]})
+        self.assertNotIn("연결 없음", self.rgraph("apply", "--dry-run", stdin=ops).stdout)
+        out = self.rgraph("apply", stdin=ops).stdout
+        self.assertEqual(out.count("연결 없음:"), 2)
+        self.assertIn("기록 18건 더", out)
+
+    def test_apply_judges_links_after_the_whole_batch(self):
+        outcome = {"op": "outcome", "work": "w-snow", "text": "히터를 켜자 오차가 줄었다."}
+        claim = {"op": "add", "kind": "claim", "id": "heater-ok", "text": "히터가 오차를 줄인다.", "under": "snow-q",
+                 "supported_by": ["w-snow"]}
+        both = self.rgraph("apply", stdin=json.dumps({"ops": [outcome, claim]}))
+        self.assertEqual(both.returncode, 0, both.stderr)
+        self.assertNotIn("연결 없음", both.stdout)
+        alone = self.rgraph("apply", stdin=json.dumps({"ops": [outcome]}))
+        self.assertIn("`heater-ok`", alone.stdout.split("연결 없음:")[1])
+
+
 class BigScopeTest(BigCase):
     def test_budget_with_follow_up_command(self):
         text = self.out("scope", "q0")
         self.assertLessEqual(size(text), 10240)
-        self.assertIn("개 더 — rgraph scope q0 --full", text)
+        for kind in ("work", "claim"):
+            self.assertIn(f"rgraph find --kind {kind} --under q0", text)
+            self.assertLessEqual(size(self.out("find", "--kind", kind, "--under", "q0")), 9000)
         self.assertIn("`d-pending`", text)
         full = self.out("scope", "q0", "--full")
         self.assertNotIn("개 더", full)
@@ -318,13 +597,19 @@ class ModeContextTest(BigCase):
         self.assertIn("### 최근 결과", text)
         self.assertIn("### 사용자 결정 대기", text)
 
-    def test_unfocused_compaction_injects_project_brief_within_hook_budget(self):
+    def test_unfocused_compaction_asks_for_a_branch_within_hook_budget(self):
         self.turn_on(SID)
         r = self.hook("session-start", {"session_id": SID, "source": "compact"})
         text = json.loads(r.stdout)["hookSpecificOutput"]["additionalContext"]
         self.assertLessEqual(size(text), 9000)
-        self.assertIn("## 현재 프로젝트 핵심 현황 (open 분기 기준)", text)
-        self.assertIn("`d-pending`", text)
+        self.assertIn("### 가지 고르기", text)
+        self.assertNotIn("`d-pending`", text)
+
+    def test_looking_up_a_record_does_not_choose_its_branch(self):
+        self.turn_on(SID)
+        self.assertEqual(self.rgraph("show", "d-pending", session=SID).returncode, 0)
+        r = self.hook("session-start", {"session_id": SID, "source": "compact"})
+        self.assertIn("### 가지 고르기", json.loads(r.stdout)["hookSpecificOutput"]["additionalContext"])
 
     def test_korean_multibyte_compaction_never_hard_cuts_and_preserves_decisions(self):
         # Heavy Korean 65-char fields across 3 focuses: must NEVER mid-row cut ("여기서 자름")

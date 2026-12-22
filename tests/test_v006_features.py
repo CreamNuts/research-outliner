@@ -142,15 +142,16 @@ class V006FeaturesTest(ProjectCase):
             self.assertIn("비어 있습니다", r_bad.stderr)
         self.assertEqual(Path(self.graph).read_text(encoding="utf-8"), before)
 
-    def test_decision_brief_citations_accurate_followups_and_hard_9kb_cap(self):
-        # 1. Decision-oriented `brief <q>` shows separated Claim status vs evidence + work#outcome citation
-        self.rgraph("outcome", "fetch-more-stations", "관측소 추가 검증 완료.", "--weakens", "stations-beat-satellite")
+    def test_branch_brief_citations_followups_and_9kb_cap(self):
+        self.rgraph("outcome", "fetch-more-stations", "관측소 추가 검증 완료.", "--weakens", "stations-beat-satellite",
+                    "--at", "2026-12-10")
         br_q = self.rgraph("brief", "data-q")
         self.assertEqual(br_q.returncode, 0, br_q.stderr)
-        self.assertIn("핵심 근거 (판단 상태와 지지·반박 분리)", br_q.stdout)
-        self.assertIn("상태: supported | 근거: 지지 1 · 반박 1", br_q.stdout)
-        self.assertIn("`fetch-more-stations#o1`", br_q.stdout)
-        self.assertIn("다음 판단 기준 (진행·계획 작업)", br_q.stdout)
+        self.assertEqual(br_q.stdout, self.rgraph("scope", "data-q").stdout)
+        self.assertIn("`stations-beat-satellite` [supported]", br_q.stdout)
+        self.assertIn("(지지 1 · 약화 1) · 엇갈림", br_q.stdout)
+        self.assertIn("반박 `fetch-more-stations#o1`", br_q.stdout)
+        self.assertIn("expect: At least 40 stations", br_q.stdout)
 
         # 2. Omitted refs in branch B do NOT point to frontier A
         self.rgraph("add", "question", "branch-a", "--title", "최전선 A", "--text", "A 질문?",
@@ -298,7 +299,7 @@ class V006FeaturesTest(ProjectCase):
         self.assertTrue(resps[4]["result"]["isError"])
         self.assertIn("명시해야 합니다", resps[4]["result"]["content"][0]["text"])
         self.assertFalse(resps[5]["result"]["isError"])
-        self.assertIn("핵심 근거", resps[5]["result"]["content"][0]["text"])
+        self.assertIn("## 질문 `data-q`", resps[5]["result"]["content"][0]["text"])
         self.assertFalse(resps[6]["result"]["isError"])
         found_json = json.loads(resps[6]["result"]["content"][0]["text"])
         self.assertGreaterEqual(found_json["total"], 1)

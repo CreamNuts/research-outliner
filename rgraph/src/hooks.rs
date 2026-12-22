@@ -106,23 +106,18 @@ pub fn on_error(agent: Option<Agent>) -> Option<&'static str> {
 /// `where_cmd::session_focus`), falling back to `read` only when nothing was targeted/written.
 fn touched(g: &Graph, s: &Session) -> (Vec<String>, Vec<String>) {
     let f = where_cmd::session_focus(g, s);
-    let read_fallback = || -> Vec<String> {
-        let mut out: IndexSet<String> = IndexSet::new();
-        for i in s.ids("read").into_iter().filter(|i| !i.is_empty()) {
-            if let Some(h) = g.home(&i) {
-                out.insert(h.to_string());
-            }
-        }
-        out.into_iter().collect()
+    let questions_read = || -> Vec<String> {
+        let read: IndexSet<String> = s.ids("read").iter().filter_map(|i| g.resolve(i)).map(str::to_string).collect();
+        read.into_iter().filter(|i| g.home(i) == Some(i.as_str())).collect()
     };
     let for_mode = if !f.active.is_empty() {
         f.active
     } else if !f.touched.is_empty() {
         f.touched.clone()
     } else {
-        read_fallback()
+        questions_read()
     };
-    let for_changes = if !f.touched.is_empty() { f.touched } else { read_fallback() };
+    let for_changes = if !f.touched.is_empty() { f.touched } else { questions_read() };
     (for_mode, for_changes)
 }
 
@@ -326,8 +321,8 @@ fn maybe_pulse(a: &Active, g: &Graph, agent: Agent, rgraph: &str, max_budget: us
     }
 
     if agy_syntax_due {
-        let cheat = "- 읽기: `CLI brief [질문]` · `CLI find <키워드>` · `CLI scope <질문>` · `CLI show <id>`\n\
-             - 쓰기(`&&` 연결): `CLI add <question|claim|work|decision> <id> --title \"…\" --text \"…\" --under <질문>` · `CLI outcome <work> \"…\" [--supports C] [--done]` · `CLI position <질문> \"…\"` (`--hold`, 수정 `--amend <번호> \"…\"`) · `CLI set <id> [--status S] [--rm-ref P]` · 일괄 `CLI apply --schema`";
+        let cheat = "- 읽기: `CLI scope <질문>` · `CLI find <키워드>` · `CLI show <id>` · 전체 `CLI brief`\n\
+             - 쓰기(`&&` 연결): `CLI add <question|claim|work|decision> <id> --title \"…\" --text \"…\" --under <질문>` (Work는 `--need`·`--expect`·`--uses <앞 기록>`) · `CLI outcome <work> \"…\" [--supports C] [--weakens C] [--done]` · `CLI position <질문> \"…\"` (`--hold`, 수정 `--amend <번호> \"…\"`) · `CLI set <id> [--status S] [--rm-ref P]` · 일괄 `CLI apply --schema`";
         let msg = if gap_due {
             format!(
                 "연구 모드 켜짐 · CLI 문법 리마인드 ({focus_label}, 대화 {}): 마지막 그래프 기록 이후 {seen_since_write}턴{hrs_str} 경과.{status_line}\n\

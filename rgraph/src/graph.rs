@@ -765,18 +765,6 @@ impl Graph {
         list.into_iter().filter(|c| c.id != q.id).collect()
     }
 
-    /// Latest outcome date across Works directly under `qid` (non-recursive).
-    pub fn direct_latest_outcome_date(&self, qid: &str) -> Option<String> {
-        self.under(qid)
-            .into_iter()
-            .filter(|r| r.kind == "Work")
-            .flat_map(|r| r.outcomes.iter())
-            .map(|o| o.at.as_str())
-            .filter(|d| !d.is_empty())
-            .max()
-            .map(str::to_string)
-    }
-
     /// Latest outcome date across this Question and all its descendant Questions.
     pub fn latest_outcome_date(&self, qid: &str) -> Option<String> {
         let desc = self.descendants(qid);
@@ -984,6 +972,28 @@ impl Graph {
                 .cmp(&(a.2.at.as_str(), a.2.ts.as_deref().unwrap_or(""), a.0.line, a.1))
         });
         out
+    }
+
+    pub fn leads_from(&self, work: &Record) -> Option<&Record> {
+        fn when(r: &Record) -> (&str, &str, usize) {
+            (r.at.as_str(), r.ts.as_deref().unwrap_or(""), r.line)
+        }
+        let behind = |claim: &Record| self.claim_evidence(&claim.id).into_iter().map(|e| e.0).collect::<Vec<_>>();
+        let used: Vec<&Record> = work.uses.iter().filter_map(|id| self.get(id)).filter(|r| r.id != work.id).collect();
+        let named = used.iter().copied().filter(|r| r.kind == "Work");
+        named.max_by_key(|r| (self.home(&r.id) == self.home(&work.id), when(r))).or_else(|| {
+            let on = used.iter().flat_map(|r| &r.on).filter_map(|id| self.get(id));
+            used.iter()
+                .copied()
+                .chain(on)
+                .flat_map(|r| match r.kind.as_str() {
+                    "Work" => vec![r],
+                    "Claim" => behind(r),
+                    _ => Vec::new(),
+                })
+                .filter(|r| when(r) < when(work))
+                .max_by_key(|r| when(r))
+        })
     }
 
     /// Counts of `(supports, weakens)` bears pointing at `claim` across all Work outcomes.

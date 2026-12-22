@@ -23,7 +23,7 @@ In coding, the repo and `git diff` hold the current state. In AI-assisted resear
 ## What you get
 
 - **Four record types, zero process noise.** `Question` (with auto-stale `position` and low-cost `--hold` review confirmation), `Claim` (`supported · weakened · refuted` + `replaces` lineage), `Work` (immutable post-outcome `expect` + dated `outcomes` with stable `o1` IDs), and `Decision` (`by` + `why`). Raw logs and flags stay in `ref` files.
-- **Decision-oriented reading & search.** `rgraph brief [q]` surfaces current stances, unreviewed outcomes, `work#oN` citations, refuted dead-ends, next `expect` gates, and pending decisions; `rgraph find` searches and filters deterministically without ad-hoc JSONL scripts.
+- **Decision-oriented reading & search.** `rgraph scope <q>` shows one branch as a line of experiments (what led to what, with dead ends beside it), its stance, the Claims with their newest evidence, and pending decisions, without other branches' results; `rgraph brief` covers the whole project; `rgraph find` searches and filters deterministically without ad-hoc JSONL scripts.
 - **Zero overhead on normal chats.** Research mode is opt-in per session (`research-start`). Ordinary coding chats see 0 bytes of hook output.
 - **Continuity across compactions and agents.** Hooks re-inject rules and active focus after compaction (`≤ 9 KB`), refresh CLI syntax on long Antigravity sessions, alert active sessions when peers or `git pull` change linked branches, and nudge long silent sessions (`5 → 10 → 20` turns). In multi-agent hosts like T3 Code, switching `Claude ↔ Codex ↔ Antigravity` stays one continuous session.
 - **5-second visual check-ins.** Run `research-where` for a single-screen session compass (milestones, active focus, grounded KPIs, next gate), or `research-explain` for a 4-act plain-language method & bottleneck storyboard.
@@ -92,7 +92,7 @@ codex plugin add research@rgraph
 |---|---|
 | `rgraph init <root-id> --title "…" --text "…" --project <name>` | Initialize `research/graph.jsonl` |
 | `rgraph on [q]` / `rgraph off` / `rgraph rules` | Toggle research mode or print rules read-only |
-| `rgraph outline` / `scope <q>` / `show <id>…` / `brief [q]` | Tree map, branch scope, record details (`#N [hash]`), and decision-oriented briefing |
+| `rgraph outline` / `scope <q>` / `show <id>…` / `brief [q]` | Tree map, branch scope, record details (`#N [hash]`), and project briefing (`brief <q>` = `scope <q>`) |
 | `rgraph find [query] [--kind K] [--status S] [--under Q] [--ref P] [--limit N] [--offset N]` | Deterministic search & filter across `graph.jsonl` (text or `--json` with `next_offset` paging and `graph_hash`) |
 | `rgraph where [--json [--compact]]` | Session compass JSON (hard `9 KB` compact / `20 KB` full; includes `frontier` when sessionless) |
 | `rgraph add <question\|claim\|work\|decision> <id> …` | Add a validated record (`--supported-by w[#oN]` for Claim evidence) |

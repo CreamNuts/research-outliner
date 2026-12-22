@@ -4,6 +4,30 @@ All notable changes to the `research` plugin and `rgraph` CLI are documented in 
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.0.8] - 2026-12-22
+
+A conversation now thinks inside one branch: it sees that branch as a line of experiments, the dead ends beside it and what is linked to it, not every other branch's results. The schema is unchanged (`research-graph/v3`).
+
+### Added
+
+- **Lines of experiments**: a Work names what led to it in `uses` (an earlier Work, Claim or Decision). The rules ask for it when a Work starts, next to `need` and `expect`. `rgraph scope` shows the newest Work and the Works it came from under `실험 흐름`, and every other tried Work under `최근 결과` with `← <what it names>`, including Works dropped before any outcome.
+- **Prompt for a Work that names nothing**: `add work` and `apply` list the five most recent Works of the Question and the command to link one. Nothing is blocked.
+- **Prompt for an outcome that bears on no Claim**: `outcome` and `apply` offer the Claims its Work names in `uses`, else up to three Claims of the same Question that share at least two words with it. They print nothing when none fit. `apply` judges links after the whole batch, shows two prompts and a count, and stays silent on `--dry-run`.
+- **Taking a wrong link back**: `rgraph outcome <work> --amend N --unlink <claim>` (with `--supports`/`--weakens` it flips the direction) and `rgraph set <id> --rm-uses <id>`; `apply` gains `unlink` on `outcome_amend` and `remove_uses` on `set`.
+- **Branch choice**: `rgraph on` and hook re-injection without a chosen branch print the open questions, how to pick one, and which branches moved last. The start skill says when to pick, ask, or propose a child question.
+
+### Changed
+
+- **`rgraph scope`** also shows the last five earlier positions, the outcomes the position has not taken in yet, the newest supporting and weakening outcome under each Claim, `엇갈림` on a held Claim that an outcome weakens (listed first), and the linked records of other branches (newest first, a Work by its newest outcome). Omitted rows point to the paged `rgraph find`. Ancestor questions are named without their positions, which carried other branches' results.
+- **`rgraph brief <q>`** prints the same view as `rgraph scope <q>`; the separate decision briefing is gone. `rgraph brief` alone still shows the whole project.
+- **`rgraph on` and hook re-injection give the room to the branch**: once a branch is chosen they print the short rules (`rgraph rules` prints them in full) and a map of at most 1,200 bytes, so its running Work, line of experiments, dead ends and Claims fit. After compaction the branch in focus takes the room it needs first, and other branches of the conversation that do not fit are named. `rgraph on --no-rules <q>` prints as much as `rgraph scope <q>`.
+- **The map in `on` and hooks lists questions only**, without other branches' positions, and shortens wording before it drops an open question. `rgraph outline` and `rgraph brief` still show positions.
+- **Rules**: read within the branch, check other branches once before running a new experiment, link failures to the Claim they weaken, and do not pipe output through `head`/`tail`. The short rules now list the valid statuses.
+
+### Fixed
+
+- Looking up a record before choosing a branch no longer makes its Question the conversation's focus after compaction, nor brings in other conversations' changes to that Question.
+
 ## [0.0.7] - 2026-12-19
 
 Focused on reading long graphs page by page, editing wording without stacking history, a single path contract for figures and refs, and keeping `covers` from growing with every position.

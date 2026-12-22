@@ -145,7 +145,7 @@ fn tools_list() -> Value {
         "tools": [
             {
                 "name": "rgraph_brief",
-                "description": "연구 그래프(graph.jsonl)를 읽기 전용으로 조회합니다. 기본 mode='brief'는 의사결정 중심 브리핑(현재 입장·검토 대기·근거 출처·기각 접근·다음 expect·미결 결정)을 반환합니다.",
+                "description": "연구 그래프(graph.jsonl)를 읽기 전용으로 조회합니다. 기본 mode='brief'는 `question`이 있으면 그 가지(입장·실험 흐름·시도와 결과·주장과 근거·연결된 기록)를, 없으면 프로젝트 전체 현황을 반환합니다.",
                 "inputSchema": {
                     "type": "object",
                     "properties": {
@@ -208,9 +208,9 @@ fn call_brief(args: &Map<String, Value>) -> Result<String> {
                     .get(&q)
                     .and_then(|r| g.home(&r.id))
                     .ok_or_else(|| Error::cli(format!("질문 `{q}`를 그래프에서 찾지 못했습니다 (`mode: \"outline\"` 또는 `rgraph_find` 참고)")))?;
-                text::decision_brief(&g, qid, text::ON_BUDGET - 1)
+                Ok(text::scope(&g, qid, Some(text::SCOPE_BUDGET))?.0)
             } else {
-                let ol = text::outline(&g, 3200.min(text::OUTLINE_BUDGET));
+                let ol = text::outline(&g, 3200.min(text::OUTLINE_BUDGET), text::MapView::Stances);
                 let rem = (text::ON_BUDGET - 1).saturating_sub(text::size(&ol) + 2);
                 let pb = text::project_brief(&g, &[], rem);
                 Ok(text::join_within_budget(&[ol, pb], text::ON_BUDGET - 1))
@@ -223,7 +223,7 @@ fn call_brief(args: &Map<String, Value>) -> Result<String> {
             let (out, _) = text::scope(&g, g.home(&r.id).unwrap_or(&r.id), budget)?;
             Ok(out)
         }
-        "outline" => Ok(text::outline(&g, text::OUTLINE_BUDGET)),
+        "outline" => Ok(text::outline(&g, text::OUTLINE_BUDGET, text::MapView::Stances)),
         "show" => {
             let ids = opt_str_list_strict(args, "ids")?;
             if ids.is_empty() {

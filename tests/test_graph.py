@@ -44,7 +44,7 @@ class ParseTest(ProjectCase):
         out = self.rgraph("outline").stdout
         self.assertIn("`data-q` [open] 2026-11-20 입장 [낡음]:", out)
         scope = self.rgraph("scope", "data-q").stdout
-        self.assertIn("입장 이후의 새 결과 있음 (최신 2026-11-28)", scope)
+        self.assertIn("검토 대기 결과 1개: `fetch-more-stations#o1`", scope)
 
     def test_bad_jsonl_and_duplicates_are_reported_by_check(self):
         odd = self.tmp / "odd.jsonl"

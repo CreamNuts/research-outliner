@@ -71,7 +71,7 @@ Common fields on every record:
 - `"status"`: one of the allowed statuses for `kind`
 - `"at"`: `"YYYY-MM-DD"`
 - `"under"`: parent Question id (required on every record except the single root Question)
-- Optional on any record: `"ref": ["path/to/log.md"]`, `"uses": ["other-record-id"]`, `"was": ["merged-old-id"]`,
+- Optional on any record: `"ref": ["path/to/log.md"]`, `"uses": ["other-record-id"]` (on a Work: the earlier Work, Claim or Decision the source says led to it; `scope` follows it to show the line of experiments), `"was": ["merged-old-id"]`,
   `"body": "..."`, `"detail": "..."` (omit empty optional fields; omit `"in"` during import)
 
 Kind-specific fields:

@@ -120,7 +120,7 @@ class PromptTest(HookCase):
         comp = self.context(self.hook("session-start", self.payload(A, "SessionStart", source="compact")))
         scopes = [l for l in comp.splitlines() if l.startswith("## 질문")]
         self.assertTrue(scopes and "`q4`" in scopes[0], scopes)
-        self.assertIn("범위 생략", comp)
+        self.assertIn("이 대화가 다룬 다른 질문: `q1`", comp)
 
     def test_cross_branch_bears_sessionless_writes_and_external_drift(self):
         # 1. Cross-branch `bears`: B adds an outcome on `try-gbm` (under model-q) supporting `stations-beat-satellite` (under data-q).

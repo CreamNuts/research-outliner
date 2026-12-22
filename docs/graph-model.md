@@ -25,7 +25,7 @@ flowchart TD
     Q2 --> W["Work — need · expect · outcomes · ref"]
     Q2 --> D["Decision — by · why · on"]
     W -- "outcome.bears (supports / weakens)" --> C2
-    W -. "uses (cross-branch dependency)" .-> C1
+    W -. "uses (what led to it)" .-> C1
     D -. "on (targets record)" .-> W
 ```
 
@@ -48,7 +48,7 @@ flowchart TD
 - **Pre-registration fields:** `need` (why this run is needed now) and `expect` (pass/reject threshold registered *before* observing the result — once outcomes exist, `rgraph set --expect` and `rgraph apply` refuse overwriting `expect` to preserve pre-registration integrity).
 - **Dated `outcomes[]`:** Each outcome holds an automatic stable `id` (`o1`, `o2`, …), `at`, intra-day `ts`, `text` (plain-language finding + 1–3 key numbers), optional `bears[]` (links to Claims), and optional `shows[]` (`{"dir": "supports|weakens|context", "path": "...", "caption": "..."}` pointing to plots or visual artifacts).
 - **Path contract (`shows[].path` and `ref[]`):** Relative paths are relative to the **project root** — the graph folder's parent (`<root>` = `<graph_dir>/..`, e.g. `research/figs/err.png`, `runs/a/metrics.json`). Readers resolve a relative path by trying `<root>/<path>` first and falling back to `<graph_dir>/<path>` (the legacy reading); absolute paths, `~` paths and URLs are used as written. Writers (`outcome`, `outcome --amend`, `apply` `outcome`/`outcome_amend`) rewrite a legacy graph-folder-relative `shows` path to its root-relative form only when the file exists under the graph folder, not already at `<root>/<path>`, and the rewritten path stays inside the root and exists there; otherwise the path is kept as written. Layouts that nest graphs elsewhere are outside this contract.
-- **References & cross-branch links:** `ref[]` holds paths to raw logs, scripts, or reports (`rgraph set <id> --ref P` appends; `--rm-ref P` removes one exact entry, and runs before `--ref`, so `--rm-ref "a,b" --ref "a,b"` splits a comma-joined entry); `uses[]` records cross-branch dependencies (so `hooks::changes` alerts active sessions if an upstream record they depend on changes).
+- **References & cross-branch links:** `ref[]` holds paths to raw logs, scripts, or reports (`rgraph set <id> --ref P` appends; `--rm-ref P` removes one exact entry, and runs before `--ref`, so `--rm-ref "a,b" --ref "a,b"` splits a comma-joined entry); `uses[]` names what the Work builds on: the earlier Work, Claim or Decision that led to it, in this branch or another. Followed backwards it gives the line of experiments that `rgraph scope` shows, and `hooks::changes` alerts active sessions if an upstream record they depend on changes. `rgraph set <id> --rm-uses <id>` takes a wrong link back.
 
 ### `Decision` — Direction changes & user gates
 
@@ -75,7 +75,7 @@ By default, `rgraph check` groups repetitive advisory categories (such as length
 
 A research graph fails if it turns into a verbose log dump. The agent rules (`rgraph/rules.md`) enforce five concrete writing moments and a tight prose contract:
 
-1. **Five recording moments only:** (a) starting a Work, (b) observing an outcome, (c) updating a Claim, (d) recording or queuing a Decision, and (e) wrapping up by updating `position` on moved Questions. Setup steps, code reading, debugging loops, and routine tool chatter are explicitly excluded.
+1. **Five recording moments only:** (a) starting a Work (with `need`, `expect` and the `uses` that led to it), (b) observing an outcome, (c) updating a Claim, (d) recording or queuing a Decision, and (e) wrapping up by updating `position` on moved Questions. Setup steps, code reading, debugging loops, and routine tool chatter are explicitly excluded.
 2. **Gate-based Work granularity:** Split `Work` records at Go/No-Go decision boundaries rather than dumping a month of unrelated runs into one Work (`> 5` outcomes triggers a promotion advisory).
 3. **Headline + first-sentence conclusions:** Every record gets a short natural-language `title` (2–6 words, `≤ 30` chars recommended) so `outline` and `where` scan cleanly without raw kebab-case IDs. `text`, `position`, and `outcome` lead with the core conclusion and 1–3 representative numbers (`≤ 90` chars recommended, `≤ 160` max); CLI flags, hypothesis codes, and full metric tables belong in `detail` or `ref` files.
 4. **Main-conversation writer rule:** Subagents and remote batch jobs return a one-line result with key numbers and artifact paths; only the primary conversation writes to `graph.jsonl`.
@@ -85,7 +85,8 @@ A research graph fails if it turns into a verbose log dump. The agent rules (`rg
 
 Before launching the next experiment, agents and reviewers can query the graph directly without raw JSONL parsing:
 
-- **`rgraph brief [question]`:** Pure read-only decision briefing separating recorded `Claim` status from `(supports / weakens)` counts and exact `work#oN` citations, surfacing unreviewed direct outcomes, refuted dead-ends, next `expect` criteria, and pending decisions within a strict `9 KB` budget.
+- **`rgraph scope <question>`** (also `rgraph brief <question>`)**:** one branch, for thinking inside it. It shows the current position and the outcomes it has not taken in yet, the line of experiments that led to the newest Work, the other tried Works with what each came from, earlier positions, refuted and live Claims with their newest evidence, and records of other branches only where a link reaches them. Ancestors are named without their positions, because those carry the results of sibling branches.
+- **`rgraph brief`:** the whole project, for questions about the project as a whole: the question map with positions, the most active branch, pending decisions, running and planned Works, recent outcomes, refuted approaches and key files, within `9 KB`.
 - **`rgraph find`:** Deterministic multi-token search and filter (`--kind`, `--status`, `--under`, `--ref`, `--since`/`--until`, `--json`) across records, positions, outcomes, and refs. Pages with `--limit 1~200` and `--offset N`; `--json` reports `total`, `offset`, `limit`, `shown`, `omitted`, `next_offset` and `graph_hash` (the first 12 hex of the SHA-1 of the graph bytes it read).
 - **`rgraph where` (including sessionless `frontier`):** Works even when research mode is off, surfacing active open leaf branches in `frontier` while preserving `focus: []` for conversation ownership.
 

@@ -9,9 +9,9 @@ allowed-tools: Bash(rgraph:*)
 # Research mode: start or resume
 
 This skill is the only door into research mode. Claude Code has already run `rgraph on`, which recorded
-the mode for this conversation and printed the writing rules, the question map, and either your prior
-focus's scope or an open-branch project brief (active frontier spotlight, pending decisions, running/planned
-work, recent outcomes & decisions, key `ref` files, refuted claims, and active peer sessions):
+the mode for this conversation and printed the short writing rules (`rgraph rules` prints them in full), the question map, and either your prior
+branch's scope or, when no branch is chosen yet, how to choose one. The map lists questions only: other
+branches' results are left out on purpose, so they do not narrow your thinking before you pick a branch:
 
 !`rgraph on 2>&1`
 
@@ -34,15 +34,22 @@ the file. A conversation that never runs this skill sees none of it.
 ## Then
 
 1. If the output starts with the rules and the question map, the mode is on.
-   - **If the user provided an argument** (a question id, topic, or concrete task such as `data-q 겨울 관측소 오차 분석하자` or `오늘 겨울 오차 분석하자`):
-     - Match the user's intent against the printed question map (never guess from an accidental substring). If one clear question matches and its `## 질문` scope was not already printed above, run `rgraph on --no-rules <exact-question-id>` once so the conversation's focus is persisted on that branch and its full scope is loaded in one call (do not use `rgraph scope` alone to switch focus, or compaction will revert to the previous branch).
-     - If the argument is a concrete task, give a tight 2–3 line orientation noting the active branch and relevant constraints (running work, pending decisions, key `ref` files, or refuted dead-ends), then proceed directly with the task.
-     - If the argument only named a branch (no task yet), summarize that branch in 5–8 lines and ask what the user wants to work on next.
-   - **If the user started with no argument** (bare `/research-start`):
-     - Give a crisp **5–8 line orientation summary**, in the user's language, grounded in the printed scope or open-branch brief:
-       - Root goal and the active frontier / restored branch's current position (noting any missing or `[낡음]` position).
-       - Currently running/planned work, decisions pending the user, key `ref` files, any relevant refuted claims, and active peer sessions (highlighting `[겹침]`).
-     - End by asking concisely **what the user wants to work on next** (e.g., continuing the active frontier, resolving a pending decision, or switching to another branch/new task).
+   - **Choose the branch yourself**, from the argument and from what this conversation has already discussed (do not
+     hand it to a subagent, which has not seen the discussion). State in one sentence what is being found out, then pick
+     the deepest question in the map whose position the answer would change. Shared words are not enough. If a record id
+     or experiment number is named, `rgraph find <it>` tells its question.
+
+     | What you find | What you do |
+     | :--- | :--- |
+     | One question clearly fits | Run `rgraph on --no-rules <exact-question-id>` once (never `rgraph scope` alone, or compaction reverts to the old branch), and tell the user the path and the reason in one line |
+     | Two or three fit about equally | Show them with the difference between them, and ask |
+     | Only a parent fits | Start on the parent and propose a new child question |
+     | Nothing has been discussed yet | Do not guess. Offer the recently active branches and ask what to work on |
+
+   - If a prior branch was restored, check it against the current discussion the same way. When the discussion later moves
+     to another question, choose again and say so.
+   - Once on a branch, orient the user in 3–5 lines from its scope: the current position, running work, pending decisions,
+     and claims marked `엇갈림`. If the user gave a concrete task, keep it to 2–3 lines and proceed with the task.
    - Remind the user in one line if helpful that they can run `/research:research-where` (`$research:research-where`
      in Codex, `/research-where` in Antigravity) anytime to see where this session sits in the project, or
      `/research:research-explain` (`$research:research-explain`, `/research-explain`) for an intuitive 4-act visual

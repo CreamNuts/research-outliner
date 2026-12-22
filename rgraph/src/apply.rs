@@ -142,6 +142,32 @@ pub fn remove_refs(rec: &mut Record, values: &[String], ctx: &str) -> Result<()>
     Ok(())
 }
 
+pub fn unlink_claims(g: &mut Graph, work_id: &str, idx: usize, claims: &[String], ctx: &str) -> Result<()> {
+    let wanted: Vec<String> = claims.iter().map(|c| g.resolve(c).unwrap_or(c).to_string()).collect();
+    let mut bears = g.records[work_id].outcomes[idx].bears.clone();
+    for (given, claim) in claims.iter().zip(&wanted) {
+        if !bears.iter().any(|b| g.resolve(&b.claim).unwrap_or(&b.claim) == claim) {
+            return Err(Error::cli(format!("{ctx}: `{work_id}` outcome #{}는 `{given}`에 연결돼 있지 않습니다", idx + 1)));
+        }
+    }
+    bears.retain(|b| !wanted.iter().any(|w| g.resolve(&b.claim).unwrap_or(&b.claim) == w));
+    g.records.get_mut(work_id).unwrap().outcomes[idx].bears = bears;
+    Ok(())
+}
+
+pub fn remove_uses(g: &mut Graph, id: &str, targets: &[String], ctx: &str) -> Result<()> {
+    let wanted: Vec<String> = targets.iter().map(|t| g.resolve(t).unwrap_or(t).to_string()).collect();
+    let mut uses = g.records[id].uses.clone();
+    for (given, target) in targets.iter().zip(&wanted) {
+        if !uses.iter().any(|u| g.resolve(u).unwrap_or(u) == target) {
+            return Err(Error::cli(format!("{ctx}: `{id}`의 uses에 `{given}`가 없습니다")));
+        }
+    }
+    uses.retain(|u| !wanted.iter().any(|w| g.resolve(u).unwrap_or(u) == w));
+    g.records.get_mut(id).unwrap().uses = uses;
+    Ok(())
+}
+
 fn ref_listing(rec: &Record) -> String {
     if rec.refs.is_empty() {
         return "현재 ref 없음".to_string();
@@ -524,6 +550,72 @@ pub fn parent_review_hint(g: &Graph, work_id: &str) -> Option<String> {
     })
 }
 
+fn match_terms(text: &str) -> HashSet<String> {
+    let is_hangul = |c: char| ('가'..='힣').contains(&c);
+    let mut out = HashSet::new();
+    for word in text.split(|c: char| !c.is_alphanumeric()) {
+        let latin: String = word.chars().filter(|c| !is_hangul(*c)).collect();
+        let telling = latin.chars().any(|c| c.is_ascii_digit()) && latin.chars().any(char::is_alphabetic)
+            || latin.chars().all(char::is_uppercase);
+        if latin.chars().count() >= 4 || (telling && latin.chars().count() > 1) {
+            out.insert(latin.to_lowercase());
+        }
+        let stem: String = word.chars().filter(|c| is_hangul(*c)).take(2).collect();
+        if stem.chars().count() == 2 {
+            out.insert(stem);
+        }
+    }
+    out
+}
+
+const LINK_CANDIDATES: usize = 3;
+const RECENT_WORKS_OFFERED: usize = 5;
+const MIN_SHARED_TERMS: usize = 2;
+const BATCH_LINK_HINTS: usize = 2;
+
+pub fn unlinked_outcome_hint(g: &Graph, work_id: &str, idx: usize) -> Option<String> {
+    let work = g.get(work_id)?;
+    let outcome = work.outcomes.get(idx).filter(|o| o.bears.is_empty())?;
+    let held = |c: &&Record| c.kind == "Claim" && c.live() && !g.replaced_by.contains_key(&c.id);
+    let mut claims: Vec<&Record> = work.uses.iter().filter_map(|id| g.get(id)).filter(held).collect();
+    if claims.is_empty() {
+        let terms = match_terms(&format!("{} {} {}", work.title.as_deref().unwrap_or(""), work.text, outcome.text));
+        let mut ranked: Vec<(usize, &Record)> = g
+            .under(g.home(work_id)?)
+            .into_iter()
+            .filter(held)
+            .map(|c| (match_terms(&format!("{} {}", c.title.as_deref().unwrap_or(""), c.text)).intersection(&terms).count(), c))
+            .filter(|(shared, _)| *shared >= MIN_SHARED_TERMS)
+            .collect();
+        ranked.sort_by_key(|(shared, c)| std::cmp::Reverse((*shared, c.at.as_str(), c.line)));
+        claims = ranked.into_iter().map(|(_, c)| c).collect();
+    }
+    if claims.is_empty() {
+        return None;
+    }
+    let target = outcome.id.clone().unwrap_or_else(|| (idx + 1).to_string());
+    let mut lines = vec!["연결 없음: 이 결과가 지지하거나 반박하는 주장이 있으면 연결하세요 (단순 측정이면 그대로 두세요).".to_string()];
+    for c in claims.iter().take(LINK_CANDIDATES) {
+        lines.push(format!("  - {} [{}] {}", text::label(c), c.status, text::cut(&c.text, 90)));
+    }
+    lines.push(format!("  연결: `rgraph outcome {work_id} --amend {target} --supports|--weakens <claim>`"));
+    Some(lines.join("\n"))
+}
+
+pub fn unlinked_work_hint(g: &Graph, work_id: &str) -> Option<String> {
+    let work = g.get(work_id).filter(|w| w.kind == "Work" && w.uses.is_empty())?;
+    let mut earlier: Vec<&Record> =
+        g.under(g.home(work_id)?).into_iter().filter(|w| w.kind == "Work" && w.id != work.id).collect();
+    earlier.sort_by_key(|w| std::cmp::Reverse((w.latest_date(), w.latest_ts(), w.line)));
+    if earlier.is_empty() {
+        return None;
+    }
+    let mut lines = vec!["이어받은 앞 기록 없음: 이 작업을 하게 만든 결과가 있으면 연결하세요 (새 방향이면 그대로 두세요).".to_string()];
+    lines.extend(earlier.iter().take(RECENT_WORKS_OFFERED).map(|w| format!("  - {} [{}]", text::label(w), w.status)));
+    lines.push(format!("  연결: `rgraph set {work_id} --uses <id>`"));
+    Some(lines.join("\n"))
+}
+
 // --- schema & idempotency ---------------------------------------------------------------------
 
 pub fn ops_schema() -> Value {
@@ -546,7 +638,7 @@ pub fn ops_schema() -> Value {
     );
     item_props.insert("expect_hash".into(), str_desc("outcome_amend·position_amend 대상의 [hash] 확인값 (`rgraph show <id> --full`)"));
     item_props.insert("at".into(), str_desc("YYYY-MM-DD (생략 시 로컬 오늘 날짜)"));
-    for k in ["on", "uses", "was", "replaces", "append_detail", "covers", "supports", "weakens", "supported_by", "weakened_by"] {
+    for k in ["on", "uses", "was", "replaces", "append_detail", "covers", "supports", "weakens", "unlink", "supported_by", "weakened_by", "remove_uses"] {
         item_props.insert(k.into(), str_arr());
     }
     item_props.insert(
@@ -599,7 +691,7 @@ pub fn ops_schema() -> Value {
                 "items": {
                     "type": "object",
                     "required": ["op"],
-                    "description": "set의 문자열 필드(title·text·status·under·need·expect·by·why·body·detail·at)는 덮어쓰고, 목록 필드(on·uses·was·replaces·ref·append_detail)는 기존 값 뒤에 추가합니다 — ref 항목 삭제는 remove_ref",
+                    "description": "set의 문자열 필드(title·text·status·under·need·expect·by·why·body·detail·at)는 덮어쓰고, 목록 필드(on·uses·was·replaces·ref·append_detail)는 기존 값 뒤에 추가합니다 — 삭제는 remove_ref·remove_uses, 결과와 주장의 연결 해제는 outcome_amend의 unlink",
                     "properties": Value::Object(item_props)
                 }
             }
@@ -1198,6 +1290,8 @@ pub fn execute(graph_path: &str, payload: &Value, dry_run: bool, in_conv: Option
     let mut touched_set: IndexSet<String> = IndexSet::new();
     let mut primary_candidates: Vec<String> = Vec::new();
     let mut done_works: Vec<String> = Vec::new();
+    let mut new_works: Vec<String> = Vec::new();
+    let mut new_outcomes: Vec<(String, usize)> = Vec::new();
     let mut positioned_questions: HashSet<String> = HashSet::new();
     let mut check_title_ids: HashSet<String> = HashSet::new();
     let mut check_text_ids: HashSet<String> = HashSet::new();
@@ -1266,6 +1360,9 @@ pub fn execute(graph_path: &str, payload: &Value, dry_run: bool, in_conv: Option
                 r.replaces = get_replaces(o, &ctx)?;
                 let explicit_status = get_str(o, "status", &ctx)?.is_some();
 
+                if r.kind == "Work" {
+                    new_works.push(id.clone());
+                }
                 insert_record(&mut g, r);
 
                 let sup_by = get_str_list(o, "supported_by", &ctx, true)?;
@@ -1348,6 +1445,7 @@ pub fn execute(graph_path: &str, payload: &Value, dry_run: bool, in_conv: Option
                 };
                 let new_h = graph::outcome_hash(&new_o);
                 rec.outcomes.push(new_o);
+                new_outcomes.push((id.clone(), rec.outcomes.len() - 1));
                 push_refs(&mut rec.refs, &refs, graph_path);
                 if let Some(d) = detail {
                     append_detail_line(rec, &format!("[{at}] {d}"));
@@ -1376,7 +1474,7 @@ pub fn execute(graph_path: &str, payload: &Value, dry_run: bool, in_conv: Option
                     o,
                     &[
                         "op", "work", "target", "expect_hash", "text", "at", "done",
-                        "no_keep_detail", "supports", "weakens", "shows", "ref", "detail",
+                        "no_keep_detail", "supports", "weakens", "unlink", "shows", "ref", "detail",
                     ],
                     &ctx,
                     hint,
@@ -1439,8 +1537,10 @@ pub fn execute(graph_path: &str, payload: &Value, dry_run: bool, in_conv: Option
                 let detail = get_str(o, "detail", &ctx)?;
                 let done = get_bool(o, "done", &ctx)?;
                 let no_keep_detail = get_bool(o, "no_keep_detail", &ctx)?;
+                let unlink: Vec<String> = get_str_list(o, "unlink", &ctx, true)?.iter().map(|c| clean_id(c)).collect();
                 if body_opt.is_none()
                     && incoming_bears.is_empty()
+                    && unlink.is_empty()
                     && incoming_shows.is_empty()
                     && refs.is_empty()
                     && detail.is_none()
@@ -1449,6 +1549,8 @@ pub fn execute(graph_path: &str, payload: &Value, dry_run: bool, in_conv: Option
                     return Err(Error::cli(format!("{ctx}: outcome_amend에 수정할 필드가 없습니다")));
                 }
 
+                unlink_claims(&mut g, &id, out_idx, &unlink, &format!("{ctx}.unlink"))?;
+                extra_warn_ids.extend(unlink.iter().filter_map(|c| g.resolve(c)).map(str::to_string));
                 let mut merged = g.records[&id].outcomes[out_idx].bears.clone();
                 push_unique_bears(&mut merged, incoming_bears, &g);
 
@@ -1494,7 +1596,7 @@ pub fn execute(graph_path: &str, payload: &Value, dry_run: bool, in_conv: Option
                     o,
                     &[
                         "op", "id", "title", "text", "under", "status", "at", "need", "expect",
-                        "by", "why", "on", "uses", "was", "replaces", "ref", "remove_ref", "body", "detail",
+                        "by", "why", "on", "uses", "was", "replaces", "ref", "remove_ref", "remove_uses", "body", "detail",
                         "append_detail", "supported_by", "weakened_by",
                     ],
                     &ctx,
@@ -1505,6 +1607,7 @@ pub fn execute(graph_path: &str, payload: &Value, dry_run: bool, in_conv: Option
                         .ok_or_else(|| Error::cli(format!("{ctx}.id: 수정할 기록 id가 필요합니다")))?,
                 );
                 let remove_ref = get_remove_ref(o, &ctx)?;
+                let rm_uses: Vec<String> = get_str_list(o, "remove_uses", &ctx, true)?.iter().map(|u| clean_id(u)).collect();
                 let id = g
                     .resolve(&want)
                     .ok_or_else(|| Error::cli(format!("{ctx}.id: `{want}`가 그래프에 없습니다")))?
@@ -1556,12 +1659,14 @@ pub fn execute(graph_path: &str, payload: &Value, dry_run: bool, in_conv: Option
                     || !was.is_empty()
                     || !refs.is_empty()
                     || !remove_ref.is_empty()
+                    || !rm_uses.is_empty()
                     || !replaces.is_empty()
                     || !sup_by.is_empty()
                     || !wk_by.is_empty();
                 if !has_effective_change {
                     return Err(Error::cli(format!("{ctx}: set 연산에 유효한 수정 필드가 없습니다")));
                 }
+                remove_uses(&mut g, &id, &rm_uses, &format!("{ctx}.remove_uses"))?;
 
                 {
                     let rec = g.records.get_mut(&id).unwrap();
@@ -1773,7 +1878,16 @@ pub fn execute(graph_path: &str, payload: &Value, dry_run: bool, in_conv: Option
         }
     }
 
-    let mut hints = Vec::new();
+    let mut hints: Vec<String> = Vec::new();
+    if !dry_run {
+        hints.extend(new_works.iter().filter_map(|wid| unlinked_work_hint(&g, wid)));
+        hints.extend(new_outcomes.iter().filter_map(|(wid, idx)| unlinked_outcome_hint(&g, wid, *idx)));
+        let more = hints.len().saturating_sub(BATCH_LINK_HINTS);
+        if more > 0 {
+            hints.truncate(BATCH_LINK_HINTS);
+            hints.push(format!("연결 없는 기록 {more}건 더 있습니다 (`rgraph set <work> --uses <id>`, `rgraph outcome <work> --amend <oN> --supports|--weakens <claim>`)."));
+        }
+    }
     let mut hinted_qs: HashSet<String> = HashSet::new();
     for wid in &done_works {
         if let Some(qid) = g.home(wid).map(str::to_string) {

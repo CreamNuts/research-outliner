@@ -39,7 +39,7 @@ class OnOffTest(ProjectCase):
         k = key(SID)
         self.assertIn("연구 모드가 켜졌습니다 (질문 `data-q`)", out)
         self.assertIn(f"{command_name()} scope <질문 id>", out)
-        self.assertIn(f"{command_name()} add <question|claim|work|decision>", out)
+        self.assertIn("CLI add <question|claim|work|decision>", out)
         self.assertIn("질문 지도", out)
         self.assertIn("## 질문 `data-q` [open]", out)
         log = self.log(k)
@@ -67,10 +67,10 @@ class OnOffTest(ProjectCase):
     def test_unknown_question_still_turns_the_mode_on(self):
         out = self.on("no-such-question", session=SID)
         self.assertIn("질문 `no-such-question`를 그래프에서 찾지 못했습니다", out)
-        self.assertIn("## 현재 프로젝트 핵심 현황", out)
+        self.assertIn("### 가지 고르기", out)
         self.assertIsNone(self.log(key(SID))[0]["question"])
 
-    def test_on_without_args_prints_frontier_brief_refs_refuted_and_peers(self):
+    def test_on_without_a_branch_offers_every_open_question_and_no_branch_results(self):
         self.rgraph("add", "claim", "sat-is-enough", "--title", "위성 단독 충분",
                     "--text", "위성 자료만으로도 겨울철 1.5도 오차를 달성한다.",
                     "--under", "data-q", "--status", "refuted")
@@ -78,19 +78,38 @@ class OnOffTest(ProjectCase):
         self.turn_on(peer, "data-q")
 
         out = self.on(session=SID)
-        self.assertIn("## 현재 프로젝트 핵심 현황 (open 분기 기준)", out)
-        self.assertIn("활성 최전선: `data-q`", out)
+        self.assertIn("### 가지 고르기", out)
+        self.assertIn("- 최근에 움직인 가지: `data-q`", out)
         self.assertIn("### 함께 켜진 다른 대화", out)
         self.assertIn(short(key(peer)), out)
-        self.assertIn("`buy-satellite-license`", out)
-        self.assertIn("`fetch-more-stations`", out)
-        self.assertIn("`compare-sources`", out)
-        self.assertIn("`use-stations`", out)
-        self.assertIn("### 핵심 참조 파일 (ref)", out)
-        self.assertIn("`logs/compare.md`", out)
-        self.assertIn("기각된 주장 (재시도 주의)", out)
-        self.assertIn("`sat-is-enough`", out)
-        self.assertNotIn("`try-gbm`", out)
+        for line in Path(self.graph).read_text(encoding="utf-8").splitlines()[1:]:
+            r = json.loads(line)
+            if r["kind"] == "Question":
+                if r["status"] == "open":
+                    self.assertIn(f"`{r['id']}` [open] {r['text'][:60]}", out)
+                for p in r.get("positions", []):
+                    self.assertNotIn(p["text"][:40], out)
+            else:
+                self.assertNotIn(f"`{r['id']}`", out)
+
+        self.assertIn("Station data beats the satellite feed", self.on("data-q", session=SID))
+
+    def test_a_focused_conversation_never_sees_a_sibling_branch_position(self):
+        self.rgraph("add", "question", "wind-q", "--title", "바람 영향", "--text", "바람이 오차를 키우는가?", "--under", "root-q")
+        self.rgraph("position", "wind-q", "바람은 오차와 무관하다고 본다.")
+        payload = json.dumps({"session_id": SID, "source": "compact"})
+        for out in (self.on("data-q", session=SID), self.rgraph("hook", "session-start", stdin=payload).stdout):
+            self.assertIn("바람이 오차를 키우는가?", out)
+            self.assertNotIn("바람은 오차와 무관하다고", out)
+
+    def test_every_open_question_stays_choosable_in_a_wide_graph(self):
+        for i in range(26):
+            self.rgraph("add", "question", f"wide-{i}", "--title", f"넓은 질문 {i}", "--under", "data-q" if i < 20 else "wide-0",
+                        "--text", f"질문 {i}: " + "여러 계절과 지형에서 관측 오차가 어떻게 달라지는지 확인할 수 있는가 " * 2)
+        out = self.on(session=SID)
+        self.assertLessEqual(len(out.encode("utf-8")), 9000)
+        for i in range(26):
+            self.assertIn(f"(`wide-{i}`)", out)
 
     def test_on_smart_matching_boundaries_no_rules_flags_and_reorient(self):
         self.rgraph("set", "data-q", "--title", "관측 소스 선정")
@@ -497,7 +516,7 @@ class WriteCommandsTest(ProjectCase):
 
         out_bare = self.on(session="ffffffff-0000-4000-8000-000000000099", env=env)
         self.assertLessEqual(len(out_bare.encode("utf-8")), 9000)
-        self.assertIn("## 현재 프로젝트 핵심 현황", out_bare)
+        self.assertIn("### 가지 고르기", out_bare)
 
         br = self.rgraph("brief", env=env)
         self.assertEqual(br.returncode, 0, br.stderr)

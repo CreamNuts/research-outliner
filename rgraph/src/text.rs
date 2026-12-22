@@ -5,15 +5,14 @@
 
 use crate::base::{self, Error, Result};
 use crate::check;
-use crate::graph::{self, Graph, Outcome, Record, KINDS, SHOWS_DIRECTIONS};
-use indexmap::IndexSet;
+use crate::graph::{self, Dated, Graph, Outcome, Record, KINDS, SHOWS_DIRECTIONS};
+use indexmap::{IndexMap, IndexSet};
 use std::collections::{HashMap, HashSet};
 
 pub const OUTLINE_BUDGET: usize = 4096;
 /// Default `rgraph scope` cap — safely below Antigravity's ~9.8 KB shell stdout truncation limit.
 pub const SCOPE_BUDGET: usize = 8800;
-pub const ON_SCOPE_BUDGET: usize = 6144;
-pub const ON_BRIEF_BUDGET: usize = 4096;
+pub const SIDE_MAP_BUDGET: usize = 1200;
 /// Combined stdout cap for `rgraph on` and `rgraph brief` (inclusive of trailing newline).
 pub const ON_BUDGET: usize = 9000;
 /// Bytes of context a hook injects (fits both Claude Code's 10,000-char inline cap and Codex's
@@ -82,7 +81,7 @@ pub fn integrity_guard(g: &Graph) -> Option<String> {
         bits.push(format!("질문 순환 {}건", cycles.len()));
     }
     Some(format!(
-        "⚠ 그래프 구조 오류({})로 판단 브리핑을 중단합니다 — 먼저 `rgraph check`로 확인하고 복구하세요.",
+        "⚠ 그래프 구조 오류({})로 현황 출력을 중단합니다 — 먼저 `rgraph check`로 확인하고 복구하세요.",
         bits.join(" · ")
     ))
 }
@@ -141,13 +140,35 @@ fn stance(g: &Graph, q: &Record, text_limit: usize) -> String {
 
 // --- outline ------------------------------------------------------------------------
 
-pub fn outline(g: &Graph, budget: usize) -> String {
+#[derive(Clone, Copy, PartialEq, Eq)]
+pub enum MapView {
+    Questions,
+    Stances,
+}
+
+pub fn outline(g: &Graph, budget: usize, view: MapView) -> String {
+    if view == MapView::Stances {
+        return render_map(g, budget, view, 0).0;
+    }
+    for ask_chars in [100, 50] {
+        let (map, open_missing) = render_map(g, budget, view, ask_chars);
+        if open_missing == 0 {
+            return map;
+        }
+    }
+    render_map(g, budget, view, 0).0
+}
+
+fn render_map(g: &Graph, budget: usize, view: MapView, ask_chars: usize) -> (String, usize) {
     let total: Vec<String> = KINDS
         .iter()
         .map(|k| format!("{} {}", k.name, g.records.values().filter(|r| r.kind == k.name).count()))
         .collect();
-    let head = [format!("그래프 {} — {}", g.path, total.join(" · ")),
-                "질문 지도 (제목/id [상태] 현재 입장 · 이 질문 아래의 살아 있는 주장, 진행·계획 작업, 결정 대기):".to_string()];
+    let legend = match view {
+        MapView::Questions => "질문 지도 (제목/id [상태] 질문; 다른 가지의 결론은 싣지 않음):",
+        MapView::Stances => "질문 지도 (제목/id [상태] 현재 입장 · 이 질문 아래의 살아 있는 주장, 진행·계획 작업, 결정 대기):",
+    };
+    let head = [format!("그래프 {} — {}", g.path, total.join(" · ")), legend.to_string()];
 
     let mut depth: HashMap<&str, usize> = HashMap::new();
     let mut order: Vec<&Record> = Vec::new();
@@ -169,6 +190,12 @@ pub fn outline(g: &Graph, budget: usize) -> String {
     }
 
     let line = |q: &Record| {
+        if view == MapView::Questions {
+            let untitled = q.title.as_deref().map(base::strip).is_none_or(str::is_empty);
+            let chars = if untitled { ask_chars.max(30) } else { ask_chars };
+            let ask = if q.live() && chars > 0 { format!(" {}", cut(&q.text, chars)) } else { String::new() };
+            return format!("{}- {} [{}]{ask}", "  ".repeat(depth[q.id.as_str()]), label(q), q.status);
+        }
         let c = counts(g, &q.id);
         let status = if q.status.is_empty() { "?" } else { &q.status };
         let body = if q.live() {
@@ -185,15 +212,19 @@ pub fn outline(g: &Graph, budget: usize) -> String {
                 if c.is_empty() { String::new() } else { format!(" · {c}") })
     };
 
+    let list_cmd = match view {
+        MapView::Questions => "rgraph find --kind question --under",
+        MapView::Stances => "rgraph scope",
+    };
     let render = |included: &HashSet<&str>| -> String {
         let mut out: Vec<String> = head.to_vec();
         fn walk<'a>(g: &'a Graph, q: &'a Record, included: &HashSet<&str>, depth: &HashMap<&str, usize>,
-                    line: &dyn Fn(&Record) -> String, out: &mut Vec<String>) {
+                    line: &dyn Fn(&Record) -> String, list_cmd: &str, out: &mut Vec<String>) {
             out.push(line(q));
             let kids: Vec<&Record> = g.children(&q.id).into_iter().filter(|c| depth.contains_key(c.id.as_str())).collect();
             for c in &kids {
                 if included.contains(c.id.as_str()) {
-                    walk(g, c, included, depth, line, out);
+                    walk(g, c, included, depth, line, list_cmd, out);
                 }
             }
             let mut dropped = 0usize;
@@ -216,14 +247,14 @@ pub fn outline(g: &Graph, budget: usize) -> String {
                 } else {
                     String::new()
                 };
-                out.push(format!("{}… 하위 질문 {dropped}개 생략 — rgraph scope {}{open_hint}",
+                out.push(format!("{}… 하위 질문 {dropped}개 생략 — {list_cmd} {}{open_hint}",
                                  "  ".repeat(depth[q.id.as_str()] + 1), q.id));
             }
         }
         let roots = g.roots();
         for r in &roots {
             if included.contains(r.id.as_str()) {
-                walk(g, r, included, &depth, &line, &mut out);
+                walk(g, r, included, &depth, &line, list_cmd, &mut out);
             }
         }
         let missing = roots.iter().filter(|r| !included.contains(r.id.as_str())).count();
@@ -290,7 +321,8 @@ pub fn outline(g: &Graph, budget: usize) -> String {
             overflow_inactive.get_or_insert(qd);
         }
     }
-    render(&included)
+    let open_missing = order.iter().filter(|q| q.status == "open" && !included.contains(q.id.as_str())).count();
+    (render(&included), open_missing)
 }
 
 // --- scope ----------------------------------------------------------------------------
@@ -506,6 +538,10 @@ fn collect_refs(g: &Graph, works: &[&Record], limit: Option<usize>) -> (Vec<Stri
     (out, out_branches, omitted, omitted_branches.into_iter().collect())
 }
 
+fn named(ids: &[String]) -> String {
+    ids.iter().map(|id| format!("`{id}`")).collect::<Vec<_>>().join(", ")
+}
+
 fn work_item(r: &Record, compact: bool) -> String {
     let body = if compact { cut(&r.text, 120) } else { r.text.clone() };
     let mut lines = vec![format!("- {} [{}] {body}", label(r), dated_status(r))];
@@ -514,6 +550,9 @@ fn work_item(r: &Record, compact: bool) -> String {
     }
     if let Some(e) = r.expect.as_deref().filter(|s| !s.is_empty()) {
         lines.push(format!("  expect: {}", if compact { cut(e, 90) } else { e.to_string() }));
+    }
+    if !r.uses.is_empty() {
+        lines.push(format!("  이어받음: {}", named(&r.uses)));
     }
     if !r.refs.is_empty() {
         let cap = if compact { 2 } else { r.refs.len() };
@@ -555,17 +594,28 @@ pub fn scope(g: &Graph, qid: &str, budget: Option<usize>) -> Result<(String, Vec
     }
     let rs = g.under(&q.id);
     let mut head = vec![format!("## 질문 {} [{}] {}", label(q), q.status, q.text)];
-    if let Some(parent) = q.under.as_deref().and_then(|u| g.get(u)) {
-        head.push(format!("상위: {} {}", label(parent), cut(&parent.text, 100)));
-    }
     if let Some(cur) = q.position() {
         let rev = cur.reviewed_at.as_deref().map_or(String::new(), |ra| format!(" · 확인 {ra}"));
         head.push(format!("현재 입장 ({}{rev}): {}", cur.at, cur.text));
-        if q.positions.len() > 1 {
-            head.push(format!("이전 입장 {}개 — rgraph show {}", q.positions.len() - 1, q.id));
-        }
-        if let Some(latest) = g.effective_stale_date(q) {
-            head.push(format!("입장 이후의 새 결과 있음 (최신 {latest}) — position 갱신 필요"));
+        let undated_today = rs
+            .iter()
+            .filter(|r| r.kind == "Work")
+            .flat_map(|r| &r.outcomes)
+            .any(|o| o.at == cur.effective_at() && (o.ts.is_none() || cur.effective_ts().is_none()));
+        let unreviewed = g.unreviewed_direct_outcomes(q);
+        if !unreviewed.is_empty() {
+            let ids: Vec<String> = unreviewed.iter().take(5).map(|(w, idx, o)| format!("`{}`", o.qualified_ref(&w.id, *idx))).collect();
+            head.push(format!(
+                "검토 대기 결과 {}개: {}{} — 입장을 고치거나 `rgraph position {} --hold`",
+                unreviewed.len(),
+                ids.join(", "),
+                if unreviewed.len() > ids.len() { " …" } else { "" },
+                q.id
+            ));
+        } else if let Some(latest) = g.effective_stale_date(q) {
+            head.push(format!("입장 이후의 하위 결과 있음 (최신 {latest}) — position 갱신 필요"));
+        } else if undated_today {
+            head.push("입장과 같은 날 나온 결과가 있어 반영 여부를 알 수 없음 (같은 날 선후 미확정)".to_string());
         }
     } else {
         head.push("현재 입장: 없음".to_string());
@@ -592,8 +642,14 @@ pub fn scope(g: &Graph, qid: &str, budget: Option<usize>) -> Result<(String, Vec
         let listed = rev_uses.iter().map(|r| format!("`{}`", r.id)).collect::<Vec<_>>().join(", ");
         head.push(format!("이 질문을 참조하는 기록: {listed}"));
     }
+    let above: Vec<String> = g.ancestors(&q.id).into_iter().filter(|a| a.id != q.id).map(label).collect();
+    if !above.is_empty() {
+        head.push(format!("상위: {}", above.join(" > ")));
+    }
 
     let more = format!("rgraph scope {} --full", q.id);
+    let more_of = |kind: &str| format!("rgraph find --kind {kind} --under {}", q.id);
+    let (more_works, more_claims, more_decisions) = (more_of("work"), more_of("claim"), more_of("decision"));
     fn newest_first(mut xs: Vec<&Record>) -> Vec<&Record> {
         xs.sort_by(|a, b| (b.at.as_str(), b.ts.as_deref().unwrap_or(""), b.line).cmp(&(a.at.as_str(), a.ts.as_deref().unwrap_or(""), a.line)));
         xs
@@ -610,16 +666,17 @@ pub fn scope(g: &Graph, qid: &str, budget: Option<usize>) -> Result<(String, Vec
     let running = newest_active(of("Work", &|r| r.status == "running"));
     let planned = newest_first(of("Work", &|r| r.status == "planned"));
     let works_all: Vec<&Record> = rs.iter().copied().filter(|r| r.kind == "Work").collect();
-    let claims = newest_first(of("Claim", &|r| r.live() && !g.replaced_by.contains_key(&r.id)));
+    let mut claims = newest_first(of("Claim", &|r| r.live() && !g.replaced_by.contains_key(&r.id)));
+    claims.sort_by_key(|c| !contested(g, c));
     let refuted = newest_first(of("Claim", &|r| r.status == "refuted" && !g.replaced_by.contains_key(&r.id)));
-    let mut outcomes: Vec<(&Outcome, &Record, usize)> = works_all
-        .iter()
-        .flat_map(|r| r.outcomes.iter().enumerate().map(move |(idx, o)| (o, *r, idx)))
-        .collect();
-    outcomes.sort_by(|a, b| {
-        (b.0.at.as_str(), b.0.ts.as_deref().unwrap_or(""), b.1.line, b.2)
-            .cmp(&(a.0.at.as_str(), a.0.ts.as_deref().unwrap_or(""), a.1.line, a.2))
-    });
+    let given_up = |w: &Record| matches!(w.status.as_str(), "dropped" | "parked");
+    let tried = newest_active(of("Work", &|w| !w.outcomes.is_empty() || given_up(w)));
+    let line = newest_active(of("Work", &|w| w.status == "running" || !w.outcomes.is_empty()))
+        .into_iter()
+        .map(|w| line_of_work(g, w, &q.id))
+        .find(|line| !line.is_empty())
+        .unwrap_or_default();
+    let others: Vec<&Record> = tried.into_iter().filter(|w| !line.iter().any(|l| l.id == w.id)).collect();
 
     // For parent/pillar questions, roll up pending Decisions and running Works from open sub-questions
     // so starting on a root/pillar question surfaces live operational work immediately.
@@ -666,14 +723,11 @@ pub fn scope(g: &Graph, qid: &str, budget: Option<usize>) -> Result<(String, Vec
         let used = g.used_by(&c.id);
         let u = if used.is_empty() { String::new() } else { format!(" · 참조됨 {}", used.len()) };
         let body = if compact { cut(&c.text, 110) } else { c.text.clone() };
-        format!("- {} [{}] {body}{}{u}", label(c), c.status, if s.is_empty() { String::new() } else { format!(" ({s})") })
-    };
-    let outcome_item = |(o, r, _): &(&Outcome, &Record, usize)| -> String {
-        let listed: Vec<String> = o.bears.iter().map(|b| format!("{} `{}`", b.dir, b.claim)).collect();
-        let ev = if o.shows.is_empty() { String::new() } else { format!(" [근거 {}]", o.shows.len()) };
-        let body = if compact { cut(&o.text, 120) } else { o.text.clone() };
-        format!("- {} {}: {body}{}{ev}", o.at, label(r),
-                if listed.is_empty() { String::new() } else { format!(" → {}", listed.join(", ")) })
+        let flag = if contested(g, c) { " · 엇갈림: 반박 결과를 보고 상태를 판단하세요" } else { "" };
+        let mut lines =
+            vec![format!("- {} [{}] {body}{}{u}{flag}", label(c), c.status, if s.is_empty() { String::new() } else { format!(" ({s})") })];
+        lines.extend(evidence_lines(g, &c.id, full));
+        lines.join("\n")
     };
     let decision = |d: &Record| -> String {
         let mut extra = Vec::new();
@@ -696,7 +750,11 @@ pub fn scope(g: &Graph, qid: &str, budget: Option<usize>) -> Result<(String, Vec
     let shown_planned = if full { &planned[..] } else { &planned[..planned.len().min(6)] };
     let shown_claims = if full { &claims[..] } else { &claims[..claims.len().min(8)] };
     let shown_refuted = if full { &refuted[..] } else { &refuted[..refuted.len().min(5)] };
-    let shown_outcomes = if full { &outcomes[..] } else { &outcomes[..outcomes.len().min(8)] };
+    let linked = linked_elsewhere(g, &q.id);
+    let past: Vec<&Dated> = q.positions.iter().rev().skip(1).collect();
+    let shown_past = &past[..past.len().min(if full { past.len() } else { 5 })];
+    let shown_line = if full { &line[..] } else { &line[..line.len().min(6)] };
+    let shown_others = if full { &others[..] } else { &others[..others.len().min(12)] };
     let shown_decided = if full { &decided[..] } else { &decided[..decided.len().min(5)] };
     let shown_sub_pending = if full { &sub_pending[..] } else { &sub_pending[..sub_pending.len().min(5)] };
     let shown_sub_running = if full { &sub_running[..] } else { &sub_running[..sub_running.len().min(5)] };
@@ -714,28 +772,138 @@ pub fn scope(g: &Graph, qid: &str, budget: Option<usize>) -> Result<(String, Vec
     running_items.extend(shown_sub_running.iter().map(|r| work_item_tagged(r, &branch_tag(r))));
 
     let mut sections = [
-        Section::new("사용자 결정 대기", pending_items, 7, 2, &more),
-        Section::new("하위 질문", g.children(&q.id).into_iter().map(child).collect(), 5, 2, &more),
-        Section::new("진행 중인 작업", running_items, 6, 2, &more),
-        Section::new("계획된 작업", shown_planned.iter().map(|r| work_item(r, compact)).collect(), 2, 0, &more),
-        Section::new("최근 결과", shown_outcomes.iter().map(outcome_item).collect(), 4, 2, &more),
-        Section::new("최근 결정", shown_decided.iter().map(|d| decision(d)).collect(), 4, 2, &more),
-        Section::new("기각된 주장 (재시도 주의)", shown_refuted.iter().map(|c| claim(c)).collect(), 3, 1, &more),
-        Section::new("살아 있는 주장", shown_claims.iter().map(|c| claim(c)).collect(), 3, 2, &more),
+        Section::new("사용자 결정 대기", pending_items, 7, 2, &format!("{more_decisions} --status pending")),
+        Section::new("하위 질문", g.children(&q.id).into_iter().map(child).collect(), 5, 2, &more_of("question")),
+        Section::new("진행 중인 작업", running_items, 7, 2, &more_works),
+        Section::new("계획된 작업", shown_planned.iter().map(|r| work_item(r, compact)).collect(), 2, 0, &more_works),
+        Section::new("실험 흐름 (최신부터 거슬러 올라감)", shown_line.iter().map(|w| step_item(g, w, &q.id, full)).collect(), 6, 2, &more_works),
+        Section::new("최근 결과", shown_others.iter().map(|w| tried_item(w, full)).collect(), 4, 2, &more_works),
+        Section::new(
+            "이전 입장",
+            shown_past.iter().map(|p| format!("- {}: {}", p.at, if full { p.text.clone() } else { cut(&p.text, 160) })).collect(),
+            2,
+            0,
+            &format!("rgraph show {} --full", q.id),
+        ),
+        Section::new("최근 결정", shown_decided.iter().map(|d| decision(d)).collect(), 4, 2, &more_decisions),
+        Section::new("기각된 주장 (재시도 주의)", shown_refuted.iter().map(|c| claim(c)).collect(), 5, 1, &more_claims),
+        Section::new("살아 있는 주장", shown_claims.iter().map(|c| claim(c)).collect(), 5, 2, &more_claims),
+        Section::new("연결된 다른 가지", linked.iter().take(if full { linked.len() } else { 6 }).cloned().collect(), 3, 1, &more),
         Section::new("핵심 참조 파일 (ref)", key_refs, 2, 1, &more),
     ];
     if !full {
         sections[0].dropped = sub_pending.len().saturating_sub(5);
         sections[2].dropped = running.len().saturating_sub(6) + sub_running.len().saturating_sub(5);
         sections[3].dropped = planned.len().saturating_sub(6);
-        sections[4].dropped = outcomes.len().saturating_sub(8);
-        sections[5].dropped = decided.len().saturating_sub(5);
-        sections[6].dropped = refuted.len().saturating_sub(5);
-        sections[7].dropped = claims.len().saturating_sub(8);
-        sections[8].dropped = refs_omitted;
+        sections[4].dropped = line.len().saturating_sub(6);
+        sections[5].dropped = others.len().saturating_sub(12);
+        sections[6].dropped = past.len().saturating_sub(5);
+        sections[7].dropped = decided.len().saturating_sub(5);
+        sections[8].dropped = refuted.len().saturating_sub(5);
+        sections[9].dropped = claims.len().saturating_sub(8);
+        sections[10].dropped = linked.len().saturating_sub(6);
+        sections[11].dropped = refs_omitted;
     }
     let text = fit(&head.join("\n"), &mut sections, budget, &more);
     Ok((text, vec![q.id.clone()]))
+}
+
+fn line_of_work<'a>(g: &'a Graph, work: &'a Record, qid: &str) -> Vec<&'a Record> {
+    let mut line = vec![work];
+    while let Some(from) = g.leads_from(line[line.len() - 1]).filter(|f| !line.iter().any(|l| l.id == f.id)) {
+        line.push(from);
+        if g.home(&from.id) != Some(qid) {
+            break;
+        }
+    }
+    if line.len() > 1 { line } else { Vec::new() }
+}
+
+fn outcome_text(o: &Outcome, full: bool) -> String {
+    let body = if full { o.text.clone() } else { cut(&o.text, 120) };
+    let bears: Vec<String> = o.bears.iter().map(|b| format!("{} `{}`", b.dir, b.claim)).collect();
+    let link = if bears.is_empty() { String::new() } else { format!(" → {}", bears.join(", ")) };
+    let shows = if o.shows.is_empty() { String::new() } else { format!(" [근거 {}]", o.shows.len()) };
+    format!("{body}{link}{shows}")
+}
+
+fn step_item(g: &Graph, w: &Record, qid: &str, full: bool) -> String {
+    let home = g.home(&w.id).filter(|h| *h != qid).map_or(String::new(), |h| format!(" (다른 가지 `{h}`)"));
+    let next = g.leads_from(w).map(|f| f.id.as_str());
+    let also: Vec<String> = w.uses.iter().filter(|u| g.resolve(u) != next).cloned().collect();
+    let also = if also.is_empty() || !home.is_empty() { String::new() } else { format!(" · 함께 근거로: {}", named(&also)) };
+    let mut lines = vec![format!("- {} [{}]{home}{also}", label(w), dated_status(w))];
+    let skip = if full { 0 } else { w.outcomes.len().saturating_sub(3) };
+    lines.extend(w.outcomes.iter().skip(skip).map(|o| format!("  {}: {}", o.at, outcome_text(o, full))));
+    if skip > 0 {
+        lines.push(format!("  앞선 결과 {skip}개 — rgraph show {}", w.id));
+    }
+    lines.join("\n")
+}
+
+fn tried_item(w: &Record, full: bool) -> String {
+    let from = if w.uses.is_empty() { String::new() } else { format!(" ← {}", named(&w.uses)) };
+    let Some(newest) = w.outcomes.last() else {
+        let last_note = w.detail.as_deref().and_then(|d| d.lines().rev().find(|l| !l.trim().is_empty())).unwrap_or(&w.text);
+        return format!("- {} [{}]: {}{from}", label(w), dated_status(w), if full { last_note.to_string() } else { cut(last_note, 120) });
+    };
+    let mut lines = vec![format!("- {} {}: {}{from}", newest.at, label(w), outcome_text(newest, full))];
+    let earlier = w.outcomes.iter().rev().skip(1);
+    if full {
+        lines.extend(earlier.map(|o| format!("  {}: {}", o.at, outcome_text(o, true))));
+    } else {
+        let verdict = earlier.into_iter().find(|o| !o.bears.is_empty()).filter(|_| newest.bears.is_empty());
+        lines.extend(verdict.map(|o| format!("  앞선 판정 {}: {}", o.at, outcome_text(o, false))));
+    }
+    lines.join("\n")
+}
+
+fn contested(g: &Graph, c: &Record) -> bool {
+    matches!(c.status.as_str(), "open" | "supported") && g.supports_weakens(&c.id).1 > 0
+}
+
+fn evidence_lines(g: &Graph, claim_id: &str, full: bool) -> Vec<String> {
+    let evidence = g.claim_evidence(claim_id);
+    [("weakens", "반박"), ("supports", "지지")]
+        .iter()
+        .flat_map(|(dir, name)| {
+            evidence.iter().filter(move |e| e.3 == *dir).take(if full { usize::MAX } else { 1 }).map(move |(w, idx, o, _)| {
+                let body = if full { o.text.clone() } else { cut(&o.text, 100) };
+                format!("  {name} `{}` {}: {body}", o.qualified_ref(&w.id, *idx), o.at)
+            })
+        })
+        .collect()
+}
+
+fn linked_elsewhere(g: &Graph, qid: &str) -> Vec<String> {
+    fn names<'a>(g: &'a Graph, r: &'a Record) -> impl Iterator<Item = &'a str> {
+        let bears = r.outcomes.iter().flat_map(|o| &o.bears).map(|b| &b.claim);
+        r.uses.iter().chain(&r.on).chain(r.replaces.iter().map(|x| &x.id)).chain(bears).filter_map(|id| g.resolve(id))
+    }
+    let is_own = |id: &str| g.get(id).is_some_and(|r| r.kind != "Question" && g.home(id) == Some(qid));
+    let mut links: IndexMap<&str, &str> = IndexMap::new();
+    for r in g.records.values().filter(|r| r.kind != "Question") {
+        if !is_own(&r.id) && r.on.iter().any(|id| g.resolve(id) == Some(qid)) {
+            links.entry(&r.id).or_insert(qid);
+        }
+        for id in names(g, r) {
+            match (is_own(&r.id), is_own(id)) {
+                (true, false) => links.entry(id).or_insert(&r.id),
+                (false, true) => links.entry(&r.id).or_insert(id),
+                _ => continue,
+            };
+        }
+    }
+    let mut linked: Vec<(&Record, &str)> =
+        links.into_iter().filter_map(|(id, via)| Some((g.get(id).filter(|r| r.kind != "Question")?, via))).collect();
+    linked.sort_by_key(|(r, _)| std::cmp::Reverse((r.status == "pending", r.latest_date(), r.latest_ts(), r.line)));
+    linked
+        .into_iter()
+        .map(|(r, via)| {
+            let said = r.outcomes.last().map_or_else(|| cut(&r.text, 90), |o| format!("결과: {}", cut(&o.text, 100)));
+            format!("- {} [{} {}] {said} (연결: `{via}`)", label(r), r.kind, r.status)
+        })
+        .collect()
 }
 
 fn format_evidence_sources(g: &Graph, claim_id: &str) -> String {
@@ -769,174 +937,6 @@ fn format_evidence_sources(g: &Graph, claim_id: &str) -> String {
     }
 }
 
-/// Decision-oriented research briefing for one Question (`rgraph brief <question>`): separates
-/// recorded Claim status from evidence counts & outcome citations, surfaces unreviewed outcomes,
-/// highlights falsified/refuted approaches, next `expect` gates, and pending Decisions.
-pub fn decision_brief(g: &Graph, qid: &str, budget: usize) -> Result<String> {
-    let q = g.get(qid).ok_or_else(|| Error::value(format!("'{qid}'")))?;
-    if q.kind != "Question" {
-        return Err(Error::value(format!("`{}`는 {}입니다 (`rgraph show {}`).", q.id, q.kind, q.id)));
-    }
-    let rs = g.under(&q.id);
-    let mut head = vec![format!("## 질문 {} [{}] {}", label(q), q.status, q.text)];
-    if let Some(parent) = q.under.as_deref().and_then(|u| g.get(u)) {
-        head.push(format!("상위: {} {}", label(parent), cut(&parent.text, 90)));
-    }
-    let direct_latest = g.direct_latest_outcome_date(&q.id);
-    let unreviewed = g.unreviewed_direct_outcomes(q);
-    if let Some(cur) = q.position() {
-        let rev = cur.reviewed_at.as_deref().map_or(String::new(), |ra| format!(" · 확인 {ra}"));
-        head.push(format!("현재 입장 ({}{rev}): {}", cur.at, cur.text));
-        let mut meta = Vec::new();
-        if let Some(d) = direct_latest.as_deref() {
-            let same_day_unknown = d == cur.at.as_str()
-                && (cur.ts.is_none()
-                    || rs.iter().filter(|r| r.kind == "Work").flat_map(|r| &r.outcomes).any(|o| o.at == d && o.ts.is_none()));
-            let note = if same_day_unknown { " (같은 날 선후 미확정)" } else { "" };
-            meta.push(format!("최신 직접 결과 {d}{note}"));
-        }
-        if let Some(stale) = g.effective_stale(q) {
-            let kind = if stale.is_direct() { "직접 결과 낡음" } else { "하위 분기 낡음" };
-            meta.push(format!("{kind}({})", stale.date()));
-        }
-        if !unreviewed.is_empty() {
-            meta.push(format!(
-                "검토 대기 {}건 (`rgraph position {} --hold` 또는 갱신)",
-                unreviewed.len(),
-                q.id
-            ));
-        }
-        if !meta.is_empty() {
-            head.push(format!("검토 상태: {}", meta.join(" · ")));
-        }
-    } else {
-        head.push("현재 입장: 미기록 (`rgraph position` 필요)".to_string());
-    }
-
-    fn newest_first(mut xs: Vec<&Record>) -> Vec<&Record> {
-        xs.sort_by(|a, b| (b.latest_date(), b.latest_ts(), b.line).cmp(&(a.latest_date(), a.latest_ts(), a.line)));
-        xs
-    }
-    let pending = newest_first(rs.iter().copied().filter(|r| r.kind == "Decision" && r.status == "pending").collect());
-    let decided = newest_first(rs.iter().copied().filter(|r| r.kind == "Decision" && r.status == "made").collect());
-    let running = newest_first(rs.iter().copied().filter(|r| r.kind == "Work" && r.status == "running").collect());
-    let planned = newest_first(rs.iter().copied().filter(|r| r.kind == "Work" && r.status == "planned").collect());
-    let works_all: Vec<&Record> = rs.iter().copied().filter(|r| r.kind == "Work").collect();
-    let claims = newest_first(
-        rs.iter()
-            .copied()
-            .filter(|r| r.kind == "Claim" && r.live() && !g.replaced_by.contains_key(&r.id))
-            .collect(),
-    );
-    let refuted = newest_first(
-        rs.iter()
-            .copied()
-            .filter(|r| r.kind == "Claim" && r.status == "refuted" && !g.replaced_by.contains_key(&r.id))
-            .collect(),
-    );
-
-    let unreviewed_items: Vec<String> = unreviewed
-        .iter()
-        .take(5)
-        .map(|(w, idx, o)| {
-            let qref = o.qualified_ref(&w.id, *idx);
-            let bears: Vec<String> = o.bears.iter().map(|b| format!("{} `{}`", b.dir, b.claim)).collect();
-            let b_str = if bears.is_empty() { String::new() } else { format!(" → {}", bears.join(", ")) };
-            format!("- {} `{qref}` {}: {}{b_str}", o.at, label(w), first_sentence(&o.text, 110))
-        })
-        .collect();
-
-    let pending_items: Vec<String> = pending
-        .iter()
-        .take(5)
-        .map(|d| {
-            let on = if d.on.is_empty() {
-                String::new()
-            } else {
-                format!(" — on: {}", d.on.iter().map(|i| format!("`{i}`")).collect::<Vec<_>>().join(", "))
-            };
-            format!("- {} [{}] {}{on}", label(d), dated_status(d), cut(&d.text, 110))
-        })
-        .collect();
-
-    let claim_items: Vec<String> = claims
-        .iter()
-        .take(7)
-        .map(|c| {
-            let (sup, wk) = g.supports_weakens(&c.id);
-            let ev_counts = format!("지지 {sup} · 반박 {wk}");
-            let src = format_evidence_sources(g, &c.id);
-            format!("- {} [상태: {} | 근거: {ev_counts}] {}{src}", label(c), c.status, cut(&c.text, 100))
-        })
-        .collect();
-
-    let refuted_items: Vec<String> = refuted
-        .iter()
-        .take(4)
-        .map(|c| {
-            let src = format_evidence_sources(g, &c.id);
-            format!("- {} [refuted] {}{src}", label(c), cut(&c.text, 100))
-        })
-        .collect();
-
-    let gate_items: Vec<String> = running
-        .iter()
-        .chain(planned.iter())
-        .take(6)
-        .map(|w| {
-            let exp = w
-                .expect
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .map(|e| format!("expect: {}", cut(e, 95)))
-                .unwrap_or_else(|| "expect: 미기록".to_string());
-            let need = w
-                .need
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .map(|n| format!(" · need: {}", cut(n, 70)))
-                .unwrap_or_default();
-            format!("- {} [{}] {}{need}\n  {exp}", label(w), dated_status(w), cut(&w.text, 90))
-        })
-        .collect();
-
-    let decided_items: Vec<String> = decided
-        .iter()
-        .take(4)
-        .map(|d| {
-            let why = d
-                .why
-                .as_deref()
-                .filter(|s| !s.is_empty())
-                .map(|w| format!(" — {}", first_sentence(w, 85)))
-                .unwrap_or_default();
-            format!("- {} [{}] {}{why}", label(d), dated_status(d), cut(&d.text, 90))
-        })
-        .collect();
-
-    let (key_refs, _, refs_omitted, _) = collect_refs(g, &works_all, Some(5));
-    let scope_cmd = format!("rgraph scope {} --full", q.id);
-    let find_cmd = format!("rgraph find --under {}", q.id);
-
-    let mut sections = [
-        Section::new("검토 대기 결과", unreviewed_items, 8, 2, &scope_cmd),
-        Section::new("미결 결정 (사용자 대기)", pending_items, 7, 2, &scope_cmd),
-        Section::new("핵심 근거 (판단 상태와 지지·반박 분리)", claim_items, 6, 2, &find_cmd),
-        Section::new("기각된 접근 (재시도 주의)", refuted_items, 5, 1, &find_cmd),
-        Section::new("다음 판단 기준 (진행·계획 작업)", gate_items, 5, 2, &scope_cmd),
-        Section::new("최근 결정", decided_items, 3, 1, &scope_cmd),
-        Section::new("핵심 참조 파일 (ref)", key_refs, 2, 1, &scope_cmd),
-    ];
-    sections[0].dropped = unreviewed.len().saturating_sub(5);
-    sections[1].dropped = pending.len().saturating_sub(5);
-    sections[2].dropped = claims.len().saturating_sub(7);
-    sections[3].dropped = refuted.len().saturating_sub(4);
-    sections[4].dropped = (running.len() + planned.len()).saturating_sub(6);
-    sections[5].dropped = decided.len().saturating_sub(4);
-    sections[6].dropped = refs_omitted;
-    Ok(fit(&head.join("\n"), &mut sections, Some(budget), &scope_cmd))
-}
-
 /// Picks an accurate follow-up command for omitted items across branches (never pointing at an
 /// unrelated frontier branch when omitted items live elsewhere).
 fn branch_followup(omitted_branches: &[String], multi_cmd: &str) -> String {
@@ -946,10 +946,34 @@ fn branch_followup(omitted_branches: &[String], multi_cmd: &str) -> String {
     }
 }
 
-/// Compact open-branch operational brief shown on `rgraph on` (when no target question is chosen),
-/// on `rgraph brief`, and on hook recovery for unfocused sessions: active frontier spotlight,
-/// peer sessions, pending user decisions, running/planned works, recent outcomes & decisions,
-/// key `ref` files, and refuted claims across open branches.
+fn peers_block(others: &[String]) -> String {
+    let mut lines: Vec<String> = others.iter().take(3).cloned().collect();
+    let extra = others.len().saturating_sub(3);
+    if extra > 0 {
+        lines.push(format!("… {extra}개 더 — rgraph where"));
+    }
+    format!("### 함께 켜진 다른 대화\n{}", lines.join("\n"))
+}
+
+pub fn branch_choice(g: &Graph, others: &[String], budget: usize) -> String {
+    let has_records = |q: &&Record| g.under(&q.id).iter().any(|r| r.kind != "Question");
+    let recent: Vec<String> = frontier_questions(g).into_iter().filter(has_records).take(3).map(label).collect();
+    let mut guide = vec![
+        "### 가지 고르기".to_string(),
+        "- 이 대화의 답이 입장을 바꿀 질문을 찾고, 그중 가장 아래 것을 골라 `rgraph on --no-rules <id>`를 실행하세요. 고른 경로와 이유를 사용자에게 한 줄로 알립니다.".to_string(),
+        "- 비슷한 후보가 둘 이상이면 차이를 붙여 묻고, 상위 질문만 맞으면 새 하위 질문을 제안하고, 논의가 아직 없으면 추측하지 말고 물으세요.".to_string(),
+    ];
+    if !recent.is_empty() {
+        guide.push(format!("- 최근에 움직인 가지: {}", recent.join(" · ")));
+    }
+    let mut tail = guide.join("\n");
+    if !others.is_empty() {
+        tail.push_str(&format!("\n\n{}", peers_block(others)));
+    }
+    let map = outline(g, budget.saturating_sub(size(&tail) + 2), MapView::Questions);
+    join_within_budget(&[map, tail], budget)
+}
+
 pub fn project_brief(g: &Graph, others: &[String], budget: usize) -> String {
     fn newest_first(mut xs: Vec<&Record>) -> Vec<&Record> {
         xs.sort_by(|a, b| (b.latest_date(), b.latest_ts(), b.line).cmp(&(a.latest_date(), a.latest_ts(), a.line)));
@@ -1356,9 +1380,10 @@ pub fn rules_compact(rgraph: &str, graph: &str, question: Option<&str>, prefix: 
     render_template(RULES_COMPACT, rgraph, graph, question, prefix)
 }
 
+const MIN_FOCUS_SCOPE: i64 = 500;
+const MIN_EARLIER_SCOPE: i64 = 1200;
+
 pub fn mode_context(g: &Graph, rgraph: &str, prefix: &str, questions: &[String], others: &[String], budget: usize) -> String {
-    // Use compact rules inside hook re-injection (`HOOK_BUDGET = 9,000 B`) so ~7 KB remains for
-    // real project context (outline + primary focus scope or active-frontier project brief).
     let head = rules_compact(rgraph, &g.path, questions.first().map(String::as_str), prefix);
     if size(&head) >= budget {
         let bytes = head.as_bytes();
@@ -1372,78 +1397,45 @@ pub fn mode_context(g: &Graph, rgraph: &str, prefix: &str, questions: &[String],
     let all_qs: Vec<&String> = questions.iter().filter(|q| g.get(q).is_some_and(|r| r.kind == "Question")).collect();
     let mut parts = vec![head];
 
-    let ol_cap = if all_qs.is_empty() {
-        (OUTLINE_BUDGET as i64).min((room / 2).max(0))
-    } else {
-        2600i64.min((room * 2 / 5).max(0))
-    };
-    if ol_cap >= 400 {
-        let ol = outline(g, ol_cap as usize);
-        if size(&ol) as i64 + 2 <= room {
-            room -= size(&ol) as i64 + 2;
-            parts.push(ol);
-        }
-    }
-
     if all_qs.is_empty() {
-        if room >= 500 {
-            let brief = project_brief(g, others, (room - 2) as usize);
-            if !brief.is_empty() && size(&brief) as i64 + 2 <= room {
-                parts.push(brief);
-            }
-        }
+        parts.push(branch_choice(g, others, room.max(0) as usize));
         return parts.join("\n\n");
     }
+    let map = outline(g, SIDE_MAP_BUDGET, MapView::Questions);
+    if size(&map) as i64 + 2 <= room {
+        room -= size(&map) as i64 + 2;
+        parts.push(map);
+    }
 
-    let other_block = (!others.is_empty()).then(|| {
-        let mut lines: Vec<String> = others.iter().take(3).cloned().collect();
-        let extra = others.len().saturating_sub(3);
-        if extra > 0 {
-            lines.push(format!("… {extra}개 더 — rgraph where"));
-        }
-        format!("### 함께 켜진 다른 대화\n{}", lines.join("\n"))
-    });
+    let other_block = (!others.is_empty()).then(|| peers_block(others));
     let reserve_other = other_block
         .as_deref()
         .map_or(0, |b| if room - size(b) as i64 >= 1200 { size(b) as i64 + 2 } else { 0 });
-    let reserve_note: i64 = if all_qs.len() > 1 { 110 } else { 0 };
+    let rest_note = |shown: usize| {
+        let ids: Vec<String> = all_qs[shown..].iter().take(5).map(|q| q.to_string()).collect();
+        let more = all_qs.len() - shown - ids.len();
+        let more = if more > 0 { format!(" 외 {more}개") } else { String::new() };
+        format!("이 대화가 다룬 다른 질문: {}{more} — rgraph scope <질문>", named(&ids))
+    };
+    let reserve_note = if all_qs.len() > 1 { size(&rest_note(1)) as i64 + 2 } else { 0 };
     room -= reserve_other + reserve_note;
 
-    const MIN_SECONDARY_SCOPE: i64 = 1200;
-    let qs = &all_qs[..all_qs.len().min(3)];
     let mut shown = 0usize;
-    for (i, qid) in qs.iter().enumerate() {
-        let remaining = (qs.len() - i) as i64;
-        let share = if remaining == 1 {
-            room
-        } else if i == 0 {
-            // Give primary focus priority; only leave budget for secondary scopes if each gets >= 1,200 B.
-            let sec_need = (remaining - 1) * MIN_SECONDARY_SCOPE;
-            if room >= 2400 + sec_need {
-                (room * 2 / 3).max(2400).min(room - sec_need)
-            } else if room >= 2400 + MIN_SECONDARY_SCOPE {
-                (room - MIN_SECONDARY_SCOPE).max(2400)
-            } else {
-                room
-            }
-        } else {
-            room.div_euclid(remaining)
-        };
-        let min_needed = if i == 0 { 500 } else { MIN_SECONDARY_SCOPE };
-        if share < min_needed {
+    for qid in all_qs.iter().take(3) {
+        if room < if shown == 0 { MIN_FOCUS_SCOPE } else { MIN_EARLIER_SCOPE } {
             break;
         }
-        if let Ok((text, _)) = scope(g, qid, Some((share - 2) as usize)) {
-            if size(&text) as i64 + 2 <= room {
-                room -= size(&text) as i64 + 2;
-                parts.push(text);
-                shown += 1;
-            }
+        let Ok((text, _)) = scope(g, qid, Some((room - 2) as usize)) else { break };
+        if size(&text) as i64 + 2 > room {
+            break;
         }
+        room -= size(&text) as i64 + 2;
+        parts.push(text);
+        shown += 1;
     }
     room += reserve_note;
     if all_qs.len() > shown {
-        let note = format!("… 이 대화가 다룬 질문 {}개의 범위 생략 — rgraph scope <질문>", all_qs.len() - shown);
+        let note = rest_note(shown);
         if room >= size(&note) as i64 + 2 {
             room -= size(&note) as i64 + 2;
             parts.push(note);
