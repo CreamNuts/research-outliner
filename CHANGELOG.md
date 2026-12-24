@@ -4,12 +4,22 @@ All notable changes to the `research` plugin and `rgraph` CLI are documented in 
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
-## [Unreleased]
+## [0.0.9] - 2026-12-24
+
+Prompts after a write now name the next command. The schema is unchanged (`research-graph/v3`).
+
+### Added
+
+- **Prompt for a Work that starts without `expect`**: `add work --status running`, `set --status running` and `apply` print the command that records a criterion before the result is known. Nothing is blocked.
+- **Notice that a review is open again**: when `outcome --amend` or `apply` rewords an outcome that the current position had reviewed, the output says so and prints the `--hold` command.
 
 ### Changed
 
 - **Prompt for an outcome that bears on no Claim**: `outcome` and `apply` now print it for every such outcome, with commands that already hold the Question and outcome ids. One adds a Claim that the outcome supports. One adds a refuted Claim for an idea that did not work, which `rgraph scope` then lists under `기각된 주장`. One links an existing Claim. In 0.0.8 the prompt printed nothing when no Claim resembled the outcome, and it never named the command for a new Claim.
 - **Rules**: when a failed outcome has no Claim to weaken, add one.
+- **`check` on a reworded outcome**: it now says that a reviewed outcome changed after its review, instead of asking for a new position. It also reports a reworded outcome that is older than the position, which only `scope` listed before. The other views mark that Question `[낡음]`, and the closing reminders of `where` name the change.
+- **Length advice for an outcome**: it asks you to keep the verdict, the labels and the comparison baseline, and to move other numbers to `--detail`.
+- **`rgraph set` usage**: the usage line, which every refused option prints, now shows `--ref` and `--uses` next to `--rm-ref` and `--rm-uses`.
 
 ### Removed
 

@@ -1,13 +1,15 @@
 //! Rule violations (exit 1) and advisory warnings (exit 0, `권고:`) in a v3 `graph.jsonl`.
 
 use crate::base;
-use crate::graph::{self, Graph, Record, BEARS_DIRECTIONS, KINDS, SHOWS_DIRECTIONS};
+use crate::graph::{self, Graph, Record, StaleReason, BEARS_DIRECTIONS, KINDS, SHOWS_DIRECTIONS};
 use std::collections::HashSet;
 use std::fmt;
 
 const STALE_RUNNING_DAYS: f64 = 14.0;
 const GRAIN_OUTCOMES_MAX: usize = 5;
 pub const TEXT_MAX_CHARS: usize = 160;
+pub const OUTCOME_LENGTH_ADVICE: &str =
+    "핵심 결론을 첫 문장에 두고, 판정·라벨·비교 기준은 남긴 채 세부 수치만 `--detail`로 옮기세요";
 pub const TITLE_MAX_CHARS: usize = 40;
 
 #[derive(PartialEq, Eq, PartialOrd, Ord)]
@@ -256,7 +258,7 @@ fn warnings_opts(g: &Graph, ids: Option<&[String]>, check_title: bool, check_tex
                 out.push(w(format!("최신 position이 {}자입니다 ({TEXT_MAX_CHARS}자 이하 권장, 핵심 결론을 첫 문장에 두세요)", base::len(&p.text))));
             }
             if let Some(o) = r.outcomes.last().filter(|o| base::len(&o.text) > TEXT_MAX_CHARS) {
-                out.push(w(format!("최근 outcome이 {}자입니다 ({TEXT_MAX_CHARS}자 이하 권장, 핵심 결론을 첫 문장에 두세요)", base::len(&o.text))));
+                out.push(w(format!("최근 outcome이 {}자입니다 ({TEXT_MAX_CHARS}자 이하 권장, {OUTCOME_LENGTH_ADVICE})", base::len(&o.text))));
             }
         }
         if r.kind == "Question" && r.status == "open" {
@@ -269,7 +271,12 @@ fn warnings_opts(g: &Graph, ids: Option<&[String]>, check_title: bool, check_tex
             } else if let Some(reason) = g.effective_stale(r) {
                 let newer = reason.date();
                 let cur = r.position().map_or("", |p| if reason.is_direct() { p.at.as_str() } else { p.effective_at() });
-                out.push(w(format!("하위 최신 결과({newer})가 현재 입장({cur})보다 새로워 position 갱신 필요")));
+                out.push(w(match reason {
+                    StaleReason::Amended(_) => {
+                        format!("확인한 결과({newer})가 그 뒤 수정됨 — 입장이 그대로면 `rgraph position {} --hold`", r.id)
+                    }
+                    _ => format!("하위 최신 결과({newer})가 현재 입장({cur})보다 새로워 position 갱신 필요"),
+                }));
             }
         }
         for p in &r.refs {
@@ -327,8 +334,8 @@ fn looks_comma_joined_refs(raw: &str) -> bool {
 }
 
 fn stale_newest_date(msg: &str) -> Option<&str> {
-    let rest = msg.strip_prefix("하위 최신 결과(")?;
-    let (date, _) = rest.split_once(")가 현재 입장(")?;
+    let rest = msg.strip_prefix("하위 최신 결과(").or_else(|| msg.strip_prefix("확인한 결과("))?;
+    let (date, _) = rest.split_once(")가 ")?;
     Some(date)
 }
 

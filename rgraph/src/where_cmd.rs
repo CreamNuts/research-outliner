@@ -1,6 +1,6 @@
 use crate::base;
 use crate::conv::Key;
-use crate::graph::{Graph, Outcome, Record, KINDS};
+use crate::graph::{Graph, Outcome, Record, StaleReason, KINDS};
 use crate::sessions::{self, Session};
 use crate::text::{cut, first_sentence, label, size};
 use indexmap::IndexSet;
@@ -696,8 +696,12 @@ fn build_wrap(g: &Graph, current: Option<&Session>, touched_ids: &[String]) -> V
         if let Some(q) = g.get(qid).filter(|r| r.kind == "Question" && r.status == "open") {
             if q.positions.is_empty() {
                 wrap.push(format!("질문 `{}`에 현재 입장(position)이 없습니다", q.id));
-            } else if let Some(newer) = g.effective_stale_date(q) {
-                wrap.push(format!("질문 `{}`의 입장이 최신 결과({newer})보다 오래되었습니다", q.id));
+            } else if let Some(reason) = g.effective_stale(q) {
+                let date = reason.date();
+                wrap.push(match reason {
+                    StaleReason::Amended(_) => format!("질문 `{}`에서 확인한 결과({date})가 그 뒤 수정되었습니다", q.id),
+                    _ => format!("질문 `{}`의 입장이 최신 결과({date})보다 오래되었습니다", q.id),
+                });
             }
         }
     }

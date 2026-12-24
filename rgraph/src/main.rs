@@ -136,7 +136,7 @@ const SPECS: [Spec; 22] = [
          "  question       Question id\n  text           현재 입장 문장 (--hold 사용 시 생략, --amend 시 새 문장)\n",
          "  --hold         새 결과 검토 후 기존 입장이 그대로 유효함을 기록 (이력 중복 방지)\n  --at DATE      YYYY-MM-DD (생략 시 로컬 오늘 날짜)\n  --covers REFS  검토 완료한 결과 ref (예: `w1#o2`, 생략 시 최신 직접 결과 자동 기록)\n  --amend N|latest 기존 position #N의 문장만 제자리 수정 (at·covers 유지, 검토로 치지 않음; 예: `rgraph position <q> --amend 3 \"새 문장\"`, #번호·[hash]는 `rgraph show <q> --full`)\n  --expect-hash  --amend 대상의 [hash] 확인값 (position이 여러 건이면 latest에 필요)\n  --no-keep-detail --amend 문장 교체 시 원문을 Question detail에 보존하지 않음\n"),
     spec("set", &[("id", Nargs::One)], &[], SET_OPTS,
-         "usage: rgraph set [-h] [--graph GRAPH] id [--status S] [--title TITLE] [--text TEXT] [--append-detail TEXT] [--rm-ref P] [--rm-uses ID] ...\n",
+         "usage: rgraph set [-h] [--graph GRAPH] id [--status S] [--title TITLE] [--text TEXT] [--append-detail TEXT] [--ref P] [--rm-ref P] [--uses ID] [--rm-uses ID] ...\n",
          "  id             대상 기록 id\n",
          "  --supported-by W Claim 전용: 지지 근거 Work id (`w` 또는 `w#oN`, 반복 가능)\n  --weakened-by W  Claim 전용: 약화 근거 Work id (`w` 또는 `w#oN`, 반복 가능)\n  --rm-ref P     ref에서 정확히 일치하는 항목 삭제 (반복 가능, 쉼표로 나누지 않음, --ref 추가보다 먼저 적용)\n  --rm-uses ID   잘못 이은 앞 기록 연결 해제 (반복 가능)\n  --title/--text/--under/--need/--expect/--by/--why/--on/--replaces/--uses/--ref/--was/--body/--detail/--append-detail\n  문자열 필드(--title·--text·--status·--under·--need·--expect·--by·--why·--body·--detail·--at)는 덮어쓰고, 목록 필드(--on·--uses·--was·--replaces·--ref·--append-detail)는 기존 값 뒤에 추가합니다 (삭제는 --rm-ref·--rm-uses)\n  `set`은 상태를 자동으로 바꾸지 않음: --supported-by/--weakened-by로 근거를 이어도 Claim 상태는 --status로 직접 정합니다\n"),
     spec("apply", &[("file", Nargs::Optional)], &["--schema", "--dry-run"], &[],
@@ -1134,6 +1134,9 @@ fn cmd_add(a: &Args) -> Result<i32> {
     if let Some(hint) = apply::unlinked_work_hint(&g, &id) {
         say(&hint);
     }
+    if let Some(hint) = apply::missing_expect_hint(&g, [&id]) {
+        say(&hint);
+    }
     Ok(0)
 }
 
@@ -1284,18 +1287,18 @@ fn cmd_outcome(a: &Args) -> Result<i32> {
         }
         if body_len > check::TEXT_MAX_CHARS {
             say(&format!(
-                "권고: `{id}` outcome이 {body_len}자입니다 ({}자 이하 권장, 핵심 결론을 첫 문장에 두세요 — `rgraph outcome {id} --amend {} \"…\"`로 다듬을 수 있습니다)",
+                "권고: `{id}` outcome이 {body_len}자입니다 ({}자 이하 권장, {} — `rgraph outcome {id} --amend {} \"…\"`로 다듬을 수 있습니다)",
                 check::TEXT_MAX_CHARS,
+                check::OUTCOME_LENGTH_ADVICE,
                 idx + 1
             ));
         }
         for w in warns {
             say(&format!("권고: {w}"));
         }
-        if a.flag("--done") {
-            if let Some(hint) = apply::parent_review_hint(&g, &id) {
-                say(&hint);
-            }
+        let reopened = apply::reopened_review_hint(&g, &id, idx).filter(|_| text_changed);
+        if let Some(hint) = reopened.or_else(|| apply::parent_review_hint(&g, &id).filter(|_| a.flag("--done"))) {
+            say(&hint);
         }
         return Ok(0);
     }
@@ -1340,8 +1343,9 @@ fn cmd_outcome(a: &Args) -> Result<i32> {
     }
     if body_len > check::TEXT_MAX_CHARS {
         say(&format!(
-            "권고: `{id}` outcome이 {body_len}자입니다 ({}자 이하 권장, 핵심 결론을 첫 문장에 두세요 — 중복 추가하지 말고 `rgraph outcome {id} --amend {count} \"…\"`로 다듬으세요)",
-            check::TEXT_MAX_CHARS
+            "권고: `{id}` outcome이 {body_len}자입니다 ({}자 이하 권장, {} — 중복 추가하지 말고 `rgraph outcome {id} --amend {count} \"…\"`로 다듬으세요)",
+            check::TEXT_MAX_CHARS,
+            check::OUTCOME_LENGTH_ADVICE
         ));
     }
     for w in warns {
@@ -1567,6 +1571,11 @@ fn cmd_set(a: &Args) -> Result<i32> {
         say(&format!("권고: {w}"));
     }
     print_claim_bears_hint(&id, &warns);
+    if status != old_status {
+        if let Some(hint) = apply::missing_expect_hint(&g, [&id]) {
+            say(&hint);
+        }
+    }
     if kind == "Work" && status == "done" && old_status != "done" {
         if let Some(hint) = apply::parent_review_hint(&g, &id) {
             say(&hint);

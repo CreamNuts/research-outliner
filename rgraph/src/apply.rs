@@ -7,7 +7,7 @@
 
 use crate::base::{self, Error, Result};
 use crate::check;
-use crate::graph::{self, load, Bear, Dated, Graph, Outcome, Record, Replace, Show};
+use crate::graph::{self, load, Bear, Cover, Dated, Graph, Outcome, Record, Replace, Show};
 use crate::sessions;
 use crate::splice;
 use crate::text;
@@ -548,6 +548,35 @@ pub fn parent_review_hint(g: &Graph, work_id: &str) -> Option<String> {
             q.id, q.id
         ),
     })
+}
+
+pub fn reopened_review_hint(g: &Graph, work_id: &str, idx: usize) -> Option<String> {
+    let q = g.get(g.home(work_id)?).filter(|q| q.status == "open")?;
+    let outcome = g.get(work_id)?.outcomes.get(idx)?;
+    (q.position()?.cover(work_id, idx, outcome) == Cover::Amended).then(|| {
+        format!(
+            "참고: `{0}` 입장에서 이미 확인한 결과가 수정되어 다시 검토 대상입니다 — 입장이 그대로면 `rgraph position {0} --hold`, 바뀌었으면 `rgraph position {0} \"…\"`",
+            q.id
+        )
+    })
+}
+
+pub fn missing_expect_hint<'a>(g: &Graph, started: impl IntoIterator<Item = &'a String>) -> Option<String> {
+    let lacking: Vec<&str> = started
+        .into_iter()
+        .filter_map(|id| g.get(id))
+        .filter(|w| w.kind == "Work" && w.status == "running" && w.expect.is_none() && w.outcomes.is_empty())
+        .map(|w| w.id.as_str())
+        .collect();
+    let target = match lacking[..] {
+        [] => return None,
+        [only] => only,
+        _ => "<id>",
+    };
+    Some(format!(
+        "판정 기준 없음: `{}` — 통과·기각을 가를 기준이 있으면 결과를 보기 전에 남기세요 (단순 측정이면 그대로 두세요): `rgraph set {target} --expect \"…\"`",
+        lacking.join("`, `")
+    ))
 }
 
 const RECENT_WORKS_OFFERED: usize = 5;
@@ -1261,6 +1290,8 @@ pub fn execute(graph_path: &str, payload: &Value, dry_run: bool, in_conv: Option
     let mut primary_candidates: Vec<String> = Vec::new();
     let mut done_works: Vec<String> = Vec::new();
     let mut new_works: Vec<String> = Vec::new();
+    let mut started_works: IndexSet<String> = IndexSet::new();
+    let mut amended_outcomes: Vec<(String, usize)> = Vec::new();
     let mut new_outcomes: Vec<(String, usize)> = Vec::new();
     let mut positioned_questions: HashSet<String> = HashSet::new();
     let mut check_title_ids: HashSet<String> = HashSet::new();
@@ -1332,6 +1363,7 @@ pub fn execute(graph_path: &str, payload: &Value, dry_run: bool, in_conv: Option
 
                 if r.kind == "Work" {
                     new_works.push(id.clone());
+                    started_works.insert(id.clone());
                 }
                 insert_record(&mut g, r);
 
@@ -1542,6 +1574,9 @@ pub fn execute(graph_path: &str, payload: &Value, dry_run: bool, in_conv: Option
                 if text_changed && !no_keep_detail {
                     append_detail_line(rec, &format!("[{old_at} outcome #{} 원문] {old_text}", out_idx + 1));
                 }
+                if text_changed {
+                    amended_outcomes.push((id.clone(), out_idx));
+                }
                 push_refs(&mut rec.refs, &refs, graph_path);
                 let detail_at = get_str(o, "at", &ctx)?.unwrap_or_else(|| old_at.clone());
                 if let Some(d) = detail {
@@ -1656,6 +1691,9 @@ pub fn execute(graph_path: &str, payload: &Value, dry_run: bool, in_conv: Option
                         rec.under = Some(u);
                     }
                     if let Some(v) = status {
+                        if v == "running" && rec.status != v {
+                            started_works.insert(id.clone());
+                        }
                         rec.status = v;
                     }
                     if let Some(v) = at {
@@ -1859,6 +1897,16 @@ pub fn execute(graph_path: &str, payload: &Value, dry_run: bool, in_conv: Option
         }
     }
     let mut hinted_qs: HashSet<String> = HashSet::new();
+    if !dry_run {
+        hints.extend(missing_expect_hint(&g, &started_works));
+        for (wid, idx) in &amended_outcomes {
+            if let Some(hint) = reopened_review_hint(&g, wid, *idx) {
+                if g.home(wid).is_some_and(|q| hinted_qs.insert(q.to_string())) {
+                    hints.push(hint);
+                }
+            }
+        }
+    }
     for wid in &done_works {
         if let Some(qid) = g.home(wid).map(str::to_string) {
             if !positioned_questions.contains(&qid) && hinted_qs.insert(qid) {

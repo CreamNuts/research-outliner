@@ -74,6 +74,24 @@ impl Dated {
         Dated { at, ts, text, reviewed_at: None, reviewed_ts: None, covers }
     }
 
+    pub fn cover(&self, work_id: &str, idx: usize, o: &Outcome) -> Cover {
+        let qref = o.qualified_ref(work_id, idx);
+        let num_ref = format!("{work_id}#{}", idx + 1);
+        let hash = outcome_hash(o);
+        let mut found = Cover::Absent;
+        for c in &self.covers {
+            let (target, reviewed) = c.split_once('@').map_or((c.as_str(), None), |(t, h)| (t, Some(h)));
+            if target != qref && target != num_ref {
+                continue;
+            }
+            if reviewed.is_none_or(|h| h == hash) {
+                return Cover::Current;
+            }
+            found = Cover::Amended;
+        }
+        found
+    }
+
     pub fn effective_at(&self) -> &str {
         match self.reviewed_at.as_deref() {
             Some(r) if r > self.at.as_str() => r,
@@ -133,18 +151,26 @@ impl Outcome {
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub enum StaleReason {
     Direct(String),
+    Amended(String),
     Ancestor(String),
+}
+
+#[derive(Clone, Copy, Debug, PartialEq, Eq)]
+pub enum Cover {
+    Absent,
+    Current,
+    Amended,
 }
 
 impl StaleReason {
     pub fn date(&self) -> &str {
         match self {
-            StaleReason::Direct(d) | StaleReason::Ancestor(d) => d,
+            StaleReason::Direct(d) | StaleReason::Amended(d) | StaleReason::Ancestor(d) => d,
         }
     }
 
     pub fn is_direct(&self) -> bool {
-        matches!(self, StaleReason::Direct(_))
+        matches!(self, StaleReason::Direct(_) | StaleReason::Amended(_))
     }
 }
 
@@ -788,20 +814,21 @@ impl Graph {
     }
 
     /// Actionable staleness with explicit cause: flags immediately when a direct Work under `q`
-    /// has a newer unreviewed outcome (returning the DIRECT outcome date so it is never wrongly
-    /// folded onto a child's newer date, and preserving partial `--hold --covers` isolation),
+    /// has a newer unreviewed outcome or one reworded after its review (returning the DIRECT
+    /// outcome date so it is never wrongly folded onto a child's newer date, and preserving
+    /// partial `--hold --covers` isolation),
     /// while giving indirect ancestor Questions a 7-day grace window.
     pub fn effective_stale(&self, q: &Record) -> Option<StaleReason> {
         const ANCESTOR_STALE_GRACE_DAYS: i64 = 7;
         let cur = q.position()?;
-        let direct_unreviewed = self
-            .unreviewed_direct_outcomes(q)
-            .into_iter()
-            .map(|(_, _, o)| o.at.as_str())
-            .filter(|d| !d.is_empty() && *d > cur.at.as_str())
-            .max();
-        if let Some(direct) = direct_unreviewed {
-            return Some(StaleReason::Direct(direct.to_string()));
+        let (amended, fresh): (Vec<_>, Vec<_>) =
+            self.unreviewed_direct_outcomes(q).into_iter().partition(|(w, idx, o)| cur.cover(&w.id, *idx, o) == Cover::Amended);
+        let newest = |found: Vec<(&Record, usize, &Outcome)>| found.into_iter().map(|(_, _, o)| o.at.clone()).max();
+        if let Some(date) = newest(fresh).filter(|d| *d > cur.at) {
+            return Some(StaleReason::Direct(date));
+        }
+        if let Some(date) = newest(amended) {
+            return Some(StaleReason::Amended(date));
         }
         let cur_at = cur.effective_at();
         let latest = self.latest_outcome_date(&q.id)?;
@@ -899,32 +926,11 @@ impl Graph {
         let cur = q.position();
         for w in self.under(&q.id).into_iter().filter(|r| r.kind == "Work") {
             for (idx, o) in w.outcomes.iter().enumerate() {
-                let qref = o.qualified_ref(&w.id, idx);
-                let num_ref = format!("{}#{}", w.id, idx + 1);
-                let cur_hash = outcome_hash(o);
-                let mut exact_covered = false;
-                let mut hash_changed = false;
-                if let Some(p) = cur {
-                    for c in &p.covers {
-                        match c.split_once('@') {
-                            Some((prefix, h)) if prefix == qref || prefix == num_ref => {
-                                if h == cur_hash {
-                                    exact_covered = true;
-                                } else {
-                                    hash_changed = true;
-                                }
-                            }
-                            None if c == &qref || c == &num_ref => {
-                                exact_covered = true;
-                            }
-                            _ => {}
-                        }
-                    }
-                }
-                if exact_covered {
+                let cover = cur.map_or(Cover::Absent, |p| p.cover(&w.id, idx, o));
+                if cover == Cover::Current {
                     continue;
                 }
-                let newer = hash_changed
+                let newer = cover == Cover::Amended
                     || match cur {
                         None => true,
                         Some(p) => {
