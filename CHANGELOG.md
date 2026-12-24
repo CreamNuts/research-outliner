@@ -4,6 +4,17 @@ All notable changes to the `research` plugin and `rgraph` CLI are documented in 
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [Unreleased]
+
+### Changed
+
+- **Prompt for an outcome that bears on no Claim**: `outcome` and `apply` now print it for every such outcome, with commands that already hold the Question and outcome ids. One adds a Claim that the outcome supports. One adds a refuted Claim for an idea that did not work, which `rgraph scope` then lists under `기각된 주장`. One links an existing Claim. In 0.0.8 the prompt printed nothing when no Claim resembled the outcome, and it never named the command for a new Claim.
+- **Rules**: when a failed outcome has no Claim to weaken, add one.
+
+### Removed
+
+- **Claims offered by shared words**: the guesses were often unrelated, and missed a Claim written in another language than the outcome. Live Claims that the Work names in `uses` are still listed.
+
 ## [0.0.8] - 2026-12-22
 
 A conversation now thinks inside one branch: it sees that branch as a line of experiments, the dead ends beside it and what is linked to it, not every other branch's results. The schema is unchanged (`research-graph/v3`).

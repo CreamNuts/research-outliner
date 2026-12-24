@@ -9,7 +9,7 @@
 
 기록할 5대 시점 (요청 없어도 기록; 준비·코드 읽기·디버깅 제외):
 1. 작업 시작: `add work` (`--status running --need "…" --expect "…" --uses <이 작업을 하게 만든 앞 작업·주장·결정 id>`, 새 방향일 때만 `--uses` 생략, Gate 단위 분리; outcome 후 `expect` 불변; 실행 직전 `CLI find <핵심어>`로 다른 가지의 비슷한 시도 대조)
-2. 결과 관측: `outcome` 한 줄 (`--supports`/`--weakens`, 필요 시 `--shows`/`--done`; 실패도 약화하는 주장에 연결)
+2. 결과 관측: `outcome` 한 줄 (`--supports`/`--weakens`, 필요 시 `--shows`/`--done`; 실패도 약화하는 주장에 연결, 없으면 3번처럼 새로 만듦)
 3. 믿음 변화: `add claim` (`--supported-by`/`--weakened-by <work[#oN]>`) / `set <claim> --status …` (의미 변경 시 `--replaces "<옛 id>:<이유>"`)
 4. 결정·계획 변경: `add decision` (`--by user --why "…"` 또는 `--status pending`, `--on <id>`)
 5. 대화 마무리·정리: 움직인 말단 질문에 `position` 추가 또는 유지 시 `position <q> --hold` (상위 질문은 방향·단계가 바뀔 때만 갱신)

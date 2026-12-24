@@ -550,55 +550,25 @@ pub fn parent_review_hint(g: &Graph, work_id: &str) -> Option<String> {
     })
 }
 
-fn match_terms(text: &str) -> HashSet<String> {
-    let is_hangul = |c: char| ('가'..='힣').contains(&c);
-    let mut out = HashSet::new();
-    for word in text.split(|c: char| !c.is_alphanumeric()) {
-        let latin: String = word.chars().filter(|c| !is_hangul(*c)).collect();
-        let telling = latin.chars().any(|c| c.is_ascii_digit()) && latin.chars().any(char::is_alphabetic)
-            || latin.chars().all(char::is_uppercase);
-        if latin.chars().count() >= 4 || (telling && latin.chars().count() > 1) {
-            out.insert(latin.to_lowercase());
-        }
-        let stem: String = word.chars().filter(|c| is_hangul(*c)).take(2).collect();
-        if stem.chars().count() == 2 {
-            out.insert(stem);
-        }
-    }
-    out
-}
-
-const LINK_CANDIDATES: usize = 3;
 const RECENT_WORKS_OFFERED: usize = 5;
-const MIN_SHARED_TERMS: usize = 2;
 const BATCH_LINK_HINTS: usize = 2;
 
 pub fn unlinked_outcome_hint(g: &Graph, work_id: &str, idx: usize) -> Option<String> {
     let work = g.get(work_id)?;
     let outcome = work.outcomes.get(idx).filter(|o| o.bears.is_empty())?;
-    let held = |c: &&Record| c.kind == "Claim" && c.live() && !g.replaced_by.contains_key(&c.id);
-    let mut claims: Vec<&Record> = work.uses.iter().filter_map(|id| g.get(id)).filter(held).collect();
-    if claims.is_empty() {
-        let terms = match_terms(&format!("{} {} {}", work.title.as_deref().unwrap_or(""), work.text, outcome.text));
-        let mut ranked: Vec<(usize, &Record)> = g
-            .under(g.home(work_id)?)
-            .into_iter()
-            .filter(held)
-            .map(|c| (match_terms(&format!("{} {}", c.title.as_deref().unwrap_or(""), c.text)).intersection(&terms).count(), c))
-            .filter(|(shared, _)| *shared >= MIN_SHARED_TERMS)
-            .collect();
-        ranked.sort_by_key(|(shared, c)| std::cmp::Reverse((*shared, c.at.as_str(), c.line)));
-        claims = ranked.into_iter().map(|(_, c)| c).collect();
-    }
-    if claims.is_empty() {
-        return None;
-    }
+    let question = g.home(work_id)?;
     let target = outcome.id.clone().unwrap_or_else(|| (idx + 1).to_string());
-    let mut lines = vec!["연결 없음: 이 결과가 지지하거나 반박하는 주장이 있으면 연결하세요 (단순 측정이면 그대로 두세요).".to_string()];
-    for c in claims.iter().take(LINK_CANDIDATES) {
+    let add = format!("rgraph add claim <id> --title \"…\" --text \"…\" --under {question}");
+    let mut lines = vec![
+        "연결 없음: 이 결과로 알게 된 것을 주장에 연결하세요 (단순 측정이면 그대로 두세요).".to_string(),
+        format!("  새 주장: `{add} --supported-by {work_id}#{target}`"),
+        format!("  통하지 않은 시도 (기대했던 바를 주장으로): `{add} --status refuted --weakened-by {work_id}#{target}`"),
+        format!("  이미 있는 주장: `rgraph outcome {work_id} --amend {target} --supports|--weakens <claim>`"),
+    ];
+    let built_on = work.uses.iter().filter_map(|id| g.get(id));
+    for c in built_on.filter(|c| c.kind == "Claim" && c.live() && !g.replaced_by.contains_key(&c.id)) {
         lines.push(format!("  - {} [{}] {}", text::label(c), c.status, text::cut(&c.text, 90)));
     }
-    lines.push(format!("  연결: `rgraph outcome {work_id} --amend {target} --supports|--weakens <claim>`"));
     Some(lines.join("\n"))
 }
 
@@ -1885,7 +1855,7 @@ pub fn execute(graph_path: &str, payload: &Value, dry_run: bool, in_conv: Option
         let more = hints.len().saturating_sub(BATCH_LINK_HINTS);
         if more > 0 {
             hints.truncate(BATCH_LINK_HINTS);
-            hints.push(format!("연결 없는 기록 {more}건 더 있습니다 (`rgraph set <work> --uses <id>`, `rgraph outcome <work> --amend <oN> --supports|--weakens <claim>`)."));
+            hints.push(format!("연결 없는 기록 {more}건 더 있습니다 (`rgraph set <work> --uses <id>`, `rgraph add claim … --supported-by|--weakened-by <work>#oN`, `rgraph outcome <work> --amend <oN> --supports|--weakens <claim>`)."));
         }
     }
     let mut hinted_qs: HashSet<String> = HashSet::new();

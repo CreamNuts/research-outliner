@@ -2,6 +2,7 @@
 
 import json
 import re
+import shlex
 import unittest
 from pathlib import Path
 
@@ -459,38 +460,44 @@ class UnlinkedOutcomeTest(ProjectCase):
     def claim(self, cid: str, text: str, under: str = "snow-q", *extra: str) -> None:
         self.assertEqual(self.rgraph("add", "claim", cid, "--text", text, "--under", under, *extra).returncode, 0)
 
-    def test_an_unlinked_outcome_offers_the_closest_claims_of_its_own_question(self):
-        self.claim("heater-helps", "센서 히터를 켜면 적설 오차가 줄어든다.")
-        self.claim("budget-fine", "예산은 충분하다.")
-        self.claim("heater-dropped", "센서 히터는 적설 오차와 무관하다.", "snow-q", "--status", "refuted")
-        self.claim("heater-elsewhere", "센서 히터가 적설 오차를 줄인다.", "data-q")
-        out = self.rgraph("outcome", "w-snow", "센서의 히터를 켜도 적설 오차가 그대로였다.").stdout
-        self.assertIn("연결 없음:", out)
-        self.assertIn("  - `heater-helps` [open]", out)
-        self.assertIn("rgraph outcome w-snow --amend o1 --supports|--weakens <claim>", out)
-        for other in ("budget-fine", "heater-dropped", "heater-elsewhere"):
-            self.assertNotIn(other, out)
+    def follow(self, printed: str, flag: str, cid: str) -> None:
+        command = next(c for c in re.findall(r"`rgraph ([^`]+)`", printed) if flag in c)
+        args = [cid if a in ("<id>", "<claim>") else "센서 히터가 적설 오차를 줄인다." if a == "…" else a for a in shlex.split(command)]
+        done = self.rgraph(*args)
+        self.assertEqual(done.returncode, 0, done.stderr)
 
+    def scope_section(self, heading: str) -> str:
+        return self.rgraph("scope", "snow-q").stdout.split(f"### {heading}")[1].split("### ")[0]
+
+    def test_the_offered_command_records_what_the_outcome_showed_as_a_new_claim(self):
+        out = self.rgraph("outcome", "w-snow", "Heating the sensor halved the error.").stdout
+        self.follow(out, "--supported-by", "heater-helps")
+        live = self.scope_section("살아 있는 주장")
+        self.assertIn("`heater-helps`) [supported]", live)
+        self.assertIn("`w-snow#o1`", live)
+
+    def test_the_offered_command_records_a_failed_idea_among_the_refuted_claims(self):
+        out = self.rgraph("outcome", "w-snow", "Heating the sensor changed nothing.").stdout
+        self.follow(out, "--weakened-by", "heater-helps")
+        refuted = self.scope_section("기각된 주장")
+        self.assertIn("`heater-helps`) [refuted]", refuted)
+        self.assertIn("`w-snow#o1`", refuted)
+
+    def test_a_linked_outcome_is_recorded_without_a_prompt(self):
+        self.claim("heater-helps", "센서 히터를 켜면 적설 오차가 줄어든다.")
         linked = self.rgraph("outcome", "w-snow", "다시 재도 같았다.", "--weakens", "heater-helps").stdout
         self.assertNotIn("연결 없음", linked)
 
-    def test_an_outcome_no_claim_fits_is_recorded_without_a_prompt(self):
-        self.assertNotIn("연결 없음", self.rgraph("outcome", "w-snow", "적설 구간 오차는 2도였다.").stdout)
-
-    def test_the_claim_a_work_builds_on_is_offered_before_similar_ones(self):
+    def test_only_the_live_claims_a_work_builds_on_are_named(self):
         self.claim("heater-helps", "센서 히터를 켜면 적설 오차가 줄어든다.")
         self.claim("power-is-enough", "전력은 충분하다.")
-        self.rgraph("set", "w-snow", "--uses", "power-is-enough")
+        self.claim("heater-dropped", "센서 히터는 적설 오차와 무관하다.", "snow-q", "--status", "refuted")
+        self.rgraph("set", "w-snow", "--uses", "power-is-enough", "--uses", "heater-dropped")
         out = self.rgraph("outcome", "w-snow", "센서의 히터를 켜도 적설 오차가 그대로였다.").stdout
         self.assertIn("  - `power-is-enough` [open]", out)
-        self.assertNotIn("heater-helps", out)
-
-    def test_one_shared_word_is_not_a_candidate(self):
-        self.claim("budget-grew", "예산이 충분했습니다.")
-        self.claim("sensors-fail", "센서는 자주 고장 납니다.")
-        self.claim("feed-doubles", "The feed of the north doubles in winter.")
-        for text in ("센서의 센서값을 쟀습니다.", "Clearing the cache freed most of the disk in one pass."):
-            self.assertNotIn("연결 없음", self.rgraph("outcome", "w-snow", text).stdout, text)
+        for other in ("heater-helps", "heater-dropped"):
+            self.assertNotIn(other, out)
+        self.assertIn("rgraph outcome w-snow --amend o1 --supports|--weakens <claim>", out)
 
     def test_apply_keeps_a_large_batch_short_and_a_dry_run_silent(self):
         self.claim("heater-helps", "센서 히터를 켜면 적설 오차가 줄어든다.")
@@ -508,7 +515,7 @@ class UnlinkedOutcomeTest(ProjectCase):
         self.assertEqual(both.returncode, 0, both.stderr)
         self.assertNotIn("연결 없음", both.stdout)
         alone = self.rgraph("apply", stdin=json.dumps({"ops": [outcome]}))
-        self.assertIn("`heater-ok`", alone.stdout.split("연결 없음:")[1])
+        self.assertIn("--supported-by w-snow#o2`", alone.stdout.split("연결 없음:")[1])
 
 
 class BigScopeTest(BigCase):
