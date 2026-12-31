@@ -150,6 +150,12 @@ fn start(h: &Hook, source: Source, rgraph: &str) -> Result<Option<String>> {
     if !a.newcomer && source == Source::New {
         return Ok(None);
     }
+    let seen = a.session.events.iter().rev().find(|e|e.e=="seen").and_then(|e|e.checkout.as_deref());
+    if let Some(warning) = crate::workspace::code_warning(&a.graph, seen) {
+        let g = load(&a.graph)?;
+        let body = mode_with_budget(&a, &g, rgraph, HOOK_BUDGET.saturating_sub(size(warning)+1));
+        return Ok(Some(format!("{warning}\n{body}")));
+    }
     // A prompt from this same native session on this exact snapshot is the only
     // fast path. Unknown history, agent changes and compact always restore fully.
     if source == Source::Resume && !a.newcomer {
@@ -447,7 +453,7 @@ fn prompt(h: &Hook, input: Option<&str>, invocation_num: Option<u64>, rgraph: &s
             parts.push(block);
         }
     }
-    let _ = sessions::append(&a.graph, &a.session.key, New::Seen { owner: h.caller.native.as_ref(), input: hash.as_deref(), hash: cur_hash });
+    let _ = sessions::append(&a.graph, &a.session.key, New::Seen { checkout: crate::workspace::checkout(&a.graph), owner: h.caller.native.as_ref(), input: hash.as_deref(), hash: cur_hash });
     if let Some((is_gap, is_rules, is_syntax)) = nudge_flags {
         let _ = sessions::append(&a.graph, &a.session.key, New::Nudge { gap: is_gap, rules: is_rules, syntax: is_syntax });
     }

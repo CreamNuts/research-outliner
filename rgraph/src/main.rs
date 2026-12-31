@@ -351,7 +351,9 @@ fn parse_args(argv: &[String]) -> Args {
     unknown.extend(rest);
     if !unknown.is_empty() {
         let flags: Vec<&str> = unknown.iter().map(|u| u.split('=').next().unwrap_or(u.as_str())).collect();
-        let hint = if matches!(spec.name, "add" | "set")
+        let hint = if spec.name == "outcome" && flags.contains(&"--show") {
+            r#" (그림마다 --shows "supports|figs/plot.png|핵심 비교" 형식으로 지정하세요. 방향은 supports, weakens, context 중 하나입니다.)"#
+        } else if matches!(spec.name, "add" | "set")
             && flags.iter().any(|f| matches!(*f, "--bears" | "--supports" | "--weakens"))
         {
             " (힌트: Claim에 근거 Work를 연결하려면 --supported-by <work-id> / --weakened-by <work-id>를 쓰거나, `rgraph outcome <work-id> --amend <번호> --supports <claim-id>`를 쓰세요)"
@@ -989,14 +991,15 @@ fn cmd_find(a: &Args) -> Result<i32> {
 
 fn cmd_off(a: &Args) -> Result<i32> {
     let caller = Caller::from_env();
-    let target = if let Some(explicit) = a.graph.as_deref() {
+    let closed = if let Some(explicit) = a.graph.as_deref() {
         let real_path = workspace::resolve(Path::new(explicit));
-        if !real_path.is_file() {
+        workspace::check_target(&real_path)?;
+        let target = if !real_path.is_file() {
             None
         } else {
             let real = path_string(&real_path);
             let mut keys = caller.keys();
-            if let Some(n) = &caller.native {
+            if let Some(n) = caller.native.as_ref().filter(|_| caller.thread.is_none()) {
                 let alias_path = sessions::own_file(&real, "natives", &conv::Key::native(n), "key");
                 if let Ok(raw) = std::fs::read_to_string(alias_path) {
                     if let Some(k) = conv::Key::parse(base::strip(&raw)) {
@@ -1014,16 +1017,21 @@ fn cmd_off(a: &Args) -> Result<i32> {
                 (same_graph && s.latest_mode_t().is_some() && s.state() != "off")
                     .then(|| sessions::Found { graph: real.clone(), key: k })
             })
+        };
+        if let Some(found) = target {
+            sessions::append(&found.graph, &found.key, New::Off)?;
+            true
+        } else {
+            false
         }
     } else {
-        sessions::find(&caller)
+        sessions::close_all(&caller)?
     };
-    let Some(found) = target else {
+    if closed {
+        say(&format!("연구 모드를 껐습니다. 다시 켜려면 {}.", conv::invocation("research-start")));
+    } else {
         say("이 대화는 연구 모드가 아닙니다.");
-        return Ok(0);
-    };
-    sessions::append(&found.graph, &found.key, New::Off)?;
-    say(&format!("연구 모드를 껐습니다. 다시 켜려면 {}.", conv::invocation("research-start")));
+    }
     Ok(0)
 }
 
@@ -1277,6 +1285,7 @@ fn cmd_outcome(a: &Args) -> Result<i32> {
             body_len = base::len(&new_body);
             if new_body != o.text {
                 text_changed = true;
+                workspace::note_amendment(o, &origin);
                 o.text = new_body;
             }
         }

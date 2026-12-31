@@ -41,11 +41,11 @@ pub enum New<'a> {
     /// the current session ended
     Ended,
     Read(&'a [String]),
-    Write { maintenance: bool, outcomes: &'a [String], ids: &'a [String], primary: Option<&'a str>, hash: Option<&'a str> },
+    Write { deferred: bool, maintenance: bool, outcomes: &'a [String], ids: &'a [String], primary: Option<&'a str>, hash: Option<&'a str> },
     /// the last prompt the hooks handled ("changed since" starts here); `input` is a hash of the
     /// user's input where the agent asks before every model call (Antigravity); `hash` is the
     /// graph file fingerprint observed at this prompt.
-    Seen { owner: Option<&'a Native>, input: Option<&'a str>, hash: Option<&'a str> },
+    Seen { checkout: Option<String>, owner: Option<&'a Native>, input: Option<&'a str>, hash: Option<&'a str> },
     /// a write-gap reminder pulse (or periodic rules/syntax refresh); separate from `seen` so it
     /// never advances `since()` or masks external changes.
     Nudge { gap: bool, rules: bool, syntax: bool },
@@ -85,7 +85,8 @@ impl New<'_> {
             New::Read(ids) => {
                 m.insert("ids".into(), json!(ids));
             }
-            New::Write { ids, primary, hash, maintenance, outcomes } => {
+            New::Write { ids, primary, hash, maintenance, outcomes, deferred } => {
+                if *deferred { m.insert("deferred".into(), json!(true)); }
                 if *maintenance { m.insert("maintenance".into(), json!(true)); }
                 if !outcomes.is_empty() { m.insert("outcomes".into(), json!(outcomes)); }
                 m.insert("ids".into(), json!(ids));
@@ -98,7 +99,8 @@ impl New<'_> {
                     m.insert("hash".into(), json!(h));
                 }
             }
-            New::Seen { owner, input, hash } => {
+            New::Seen { owner, input, hash, checkout } => {
+                if let Some(id) = checkout { m.insert("checkout".into(), json!(id)); }
                 native(&mut m, *owner);
                 m.insert("input".into(), json!(input));
                 if let Some(h) = hash {
@@ -127,6 +129,8 @@ pub struct Event {
     pub ids: Vec<String>,
     pub primary: Option<String>,
     pub maintenance: bool,
+    pub deferred: bool,
+    pub checkout: Option<String>,
     pub outcomes: Vec<String>,
     pub question: Option<String>,
     pub graph: Option<String>,
@@ -158,6 +162,8 @@ impl Event {
             e: e.to_string(),
             ids,
             primary: text("primary"),
+            deferred: v["deferred"].as_bool().unwrap_or(false),
+            checkout: text("checkout"),
             maintenance: v["maintenance"].as_bool().unwrap_or(false),
             outcomes: v["outcomes"].as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect(),
             question: text("question"),
@@ -276,16 +282,17 @@ fn binding(root:&Path,key:&Key)->PathBuf{
 pub fn bind_explicit(graph:&str,key:&Key){
     write_pointer(&binding(&base::cwd(),key),&Found{graph:graph.into(),key:key.clone()});
 }
-pub fn find(caller: &Caller) -> Option<Found> {
-    if caller.keys().is_empty(){return None;}
+fn candidates(caller: &Caller) -> Vec<Found> {
+    let keys = caller.keys();
+    if keys.is_empty() { return Vec::new(); }
     let mut graphs: IndexSet<String> = caller.roots.iter().flat_map(|r| graph::find_under(r))
         .map(|p| base::realpath(&p).to_string_lossy().into_owned()).collect();
     for root in &caller.roots {
         // An already active conversation still needs a corruption diagnostic.
         let p=base::realpath(root).join("research/graph.jsonl");
         if p.is_file() {graphs.insert(crate::workspace::resolve(&p).to_string_lossy().into_owned());}
-        for key in caller.keys(){
-            if let Some(f)=read_pointer(&binding(root,&key),None).filter(|f|f.key==key) {
+        for key in &keys {
+            if let Some(f)=read_pointer(&binding(root,key),None).filter(|f|&f.key==key) {
                 let path=crate::workspace::resolve(Path::new(&f.graph));
                 if path.is_file(){graphs.insert(path.to_string_lossy().into_owned());}
             }
@@ -293,6 +300,8 @@ pub fn find(caller: &Caller) -> Option<Found> {
     }
     let mut cands: Vec<Found> = Vec::new();
     let mut push_unique = |f: Found| {
+        if caller.thread.is_some() && !keys.contains(&f.key) { return; }
+        if crate::workspace::check_target(Path::new(&f.graph)).is_err() { return; }
         if !cands.iter().any(|x| x.graph == f.graph && x.key == f.key) {
             cands.push(f);
         }
@@ -310,9 +319,30 @@ pub fn find(caller: &Caller) -> Option<Found> {
     for f in beside_graphs_all(caller, graphs) {
         push_unique(f);
     }
-    if cands.is_empty() {
-        return None;
+    cands
+}
+
+/// Plain off closes each visible binding for this conversation. Explicit
+/// --graph stays scoped to a single file.
+pub fn close_all(caller: &Caller) -> Result<bool> {
+    let mut closed = false;
+    let found = candidates(caller);
+    // Without a thread id, a native alias can coexist with a standalone session.
+    // Only the resolved conversation owns the off request.
+    let selected = if caller.thread.is_none() { find(caller).map(|f| f.key) } else { None };
+    for f in found {
+        if caller.thread.is_none() && selected.as_ref() != Some(&f.key) { continue; }
+        let s = load_session(&f.graph, &f.key);
+        if s.state() != "off" {
+            append(&f.graph, &f.key, New::Off)?;
+            closed = true;
+        }
     }
+    Ok(closed)
+}
+
+pub fn find(caller: &Caller) -> Option<Found> {
+    let cands = candidates(caller);
 
     // Rank by active mode (`on` > `ended`; ignore `off` and write-only logs with no mode event),
     // then newest `on`/`joined` timestamp. Refuse ambiguous ties across distinct graphs.
@@ -572,10 +602,10 @@ pub fn log_write_any(
         return Ok(());
     }
     if let Some(a) = act {
-        return append(&a.graph, &a.session.key, New::Write { ids, primary, hash, maintenance, outcomes });
+        return append(&a.graph, &a.session.key, New::Write { ids, primary, hash, maintenance, outcomes, deferred: false });
     }
     if let Some(key) = caller.keys().into_iter().next() {
-        return append(graph, &key, New::Write { ids, primary, hash, maintenance, outcomes });
+        return append(graph, &key, New::Write { ids, primary, hash, maintenance, outcomes, deferred: false });
     }
     Ok(())
 }

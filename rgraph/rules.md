@@ -34,4 +34,4 @@
 - 현황·방법론 질문에는 `scope`·`show`로, 프로젝트 전체를 물으면 `brief`·`where`로 확인해 답하고, 시각 대시보드/스토리보드는 사용자가 `research-where`·`research-explain` 스킬을 직접 부를 때만 그립니다.
 - 사용자가 연구 모드를 끄라고 하면 `CLI off`를 실행합니다.
 
-워크트리를 옮기면 CLI workspace status로 공유 상태와 대기 건수를 확인합니다. 승인된 저장 정책에서만 주 작업 폴더에서 쓰기를 멈추고 workspace share로 전환합니다. 공유 시 실행한 트리의 코드와 결과 origin을 대조합니다. 연관된 변경은 하나의 apply 요청으로 묶습니다. 대기 파일은 반영된 결과가 아닙니다. 트리 정리 전 권한 있는 주 에이전트가 해당 트리에서 내용을 검토하고 workspace flush 후 기록과 pending 0을 확인합니다. 충돌은 양쪽을 보존하고 다시 검증합니다. 승인된 Git 교환에는 workspace import와 export를 사용하며 자동 커밋하지 않습니다.
+워크트리 이동·삭제 전 해당 트리에서 CLI workspace status로 공유 상태와 대기 건수를 확인합니다. 조회 오류나 null은 미확인이므로 삭제하지 않습니다. 새 측정은 새 outcome으로 기록하고 원래 결과의 문구만 --amend로 수정합니다. 승인된 저장 정책에서만 주 작업 폴더에서 쓰기를 멈추고 workspace share로 전환합니다. 공유 시 실행한 트리의 코드와 결과 origin을 대조합니다. 연관된 변경은 하나의 apply 요청으로 묶습니다. 대기 파일은 반영된 결과가 아닙니다. 트리 정리 전 권한 있는 주 에이전트가 해당 트리에서 내용을 검토하고 workspace flush 후 기록과 pending 0을 확인합니다. 충돌은 양쪽을 보존하고 다시 검증합니다. 승인된 Git 교환에는 workspace import와 export를 사용하며 자동 커밋하지 않습니다.

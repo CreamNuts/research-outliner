@@ -21,7 +21,7 @@ track of the question you are answering, what you tried, what changed your mind,
 decisions you made. After context compaction or a handoff, it can use those records to pick
 up the same line of work.
 
-**[What changed in 0.1.0](CHANGELOG.md#010---2026-12-27)** · Existing `research-graph/v3`
+**[What changed in 0.1.1](CHANGELOG.md#011---2026-12-29)** · Existing `research-graph/v3`
 files work without migration. Shared memory across Git worktrees is opt-in.
 
 ## How it works
@@ -101,7 +101,8 @@ a result in one checkout leaves other checkouts’ tracked files alone.
 | Receiving a snapshot | Run `rgraph workspace import` to merge independent additions and append-only histories on untouched records. Conflicts preserve both copies for review. |
 | Removing a worktree | Inspect pending requests there. An agent with write access runs `rgraph workspace flush` in that checkout and verifies both the affected records and a zero pending count. |
 
-**Deleting a checkout with pending writes loses those requests.** Independent clones do not
+**Deleting a checkout with pending writes loses those requests.** Check the count in the
+checkout being removed. If status fails or the count is unknown, keep that checkout. Independent clones do not
 share a live store. Export a snapshot for Git exchange and back up the common directory before
 deleting a repository. The workspace commands never commit or push.
 

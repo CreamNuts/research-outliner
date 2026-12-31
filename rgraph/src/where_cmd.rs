@@ -46,7 +46,7 @@ pub fn session_focus(g: &Graph, s: &Session) -> Focus {
     let mut all_homes: HashSet<String> = HashSet::new();
     for e in &s.events {
         match e.e.as_str() {
-            "write" if !e.maintenance => {
+            "write" if !e.maintenance && !e.deferred => {
                 if let Some(p) = e.primary.as_deref().filter(|s| !s.is_empty()) {
                     if let Some(h) = g.get(p).and_then(|r| g.home(&r.id)) {
                         all_homes.insert(h.to_string());
@@ -75,7 +75,7 @@ pub fn session_focus(g: &Graph, s: &Session) -> Focus {
 
     for e in s.events.iter().rev() {
         match e.e.as_str() {
-            "write" if !e.maintenance => {
+            "write" if !e.maintenance && !e.deferred => {
                 let target_ids: Vec<&str> = match e.primary.as_deref().filter(|s| !s.is_empty()) {
                     Some(p) => vec![p],
                     // Forward order so legacy multi-ID `[primary, linked_work]` logs put primary first.
@@ -232,7 +232,7 @@ fn outcome_brief(o: &Outcome) -> Value {
         .map(|s| json!({"dir": s.dir, "path": s.path, "caption": cut(&s.caption, 80)}))
         .collect();
     let mut m = Map::new();
-    for key in ["origin", "uid"] {
+    for key in ["origin", "uid", "amended"] {
         if let Some(v) = o.extra.get(key) { m.insert(key.into(), v.clone()); }
     }
     if let Some(oid) = o.id.as_deref().filter(|s| !s.is_empty()) {

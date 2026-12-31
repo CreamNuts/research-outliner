@@ -4,6 +4,18 @@ All notable changes to the `research` plugin and `rgraph` CLI are documented in 
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.1] - 2026-12-29
+
+### Fixed
+
+- Reusing a native session ID no longer opens or closes a different T3 thread. Plain
+  `off` closes the current conversation across discoverable graphs in the workspace.
+- Inaccessible shared storage cannot silently revive an old checkout session. An unreadable
+  queue reports an unknown count, and flushing keeps the selected question intact.
+- Resume checks the checkout and code revision. Visual summaries distinguish the original
+  measurement from later text corrections.
+- Mistyping `--show` now gives a copyable `--shows` example with the correct delimiter.
+
 ## [0.1.0] - 2026-12-27
 
 The agent now carries research decisions and evidence across context resets and can share

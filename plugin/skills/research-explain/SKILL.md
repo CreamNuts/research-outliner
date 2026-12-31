@@ -12,7 +12,10 @@ Current deterministic graph snapshot for this conversation:
 
 !`rgraph where --json --compact 2>&1`
 
-Compare `workspace.code` with each relevant outcome's `origin` when available.
+Compare `workspace.code` with the original measurement's `origin` when available.
+An outcome's `amended.at` and `amended.origin` describe the latest wording correction.
+Keep the original measurement date and environment. Never count an edit as a rerun.
+A null or missing `workspace.pending` leaves queue state unknown.
 Check evidence in the executing checkout. A different HEAD, a dirty tree or missing provenance
 requires verification before attributing an older result to the current code. A missing figure
 does not erase its recorded result. Exclude pending writes from confirmed results. Surface

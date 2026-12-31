@@ -1204,6 +1204,12 @@ pub fn parse(text: &str, path: &str) -> Graph {
 
 /// Read a v3 `graph.jsonl`, refusing anything that does not declare `research-graph/v3`.
 pub fn load(path: &str) -> Result<Graph> {
+    crate::workspace::check_target(Path::new(path))?;
+    load_snapshot(path)
+}
+
+/// Only snapshot exchange may read a registered checkout's inactive copy.
+pub(crate) fn load_snapshot(path: &str) -> Result<Graph> {
     let p = Path::new(path);
     let bytes = fs::read(p).map_err(|e| Error::os(&e, p))?;
     let fingerprint = base::sha1_hex(&bytes)[..12].to_string();

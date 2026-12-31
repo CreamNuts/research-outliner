@@ -21,7 +21,10 @@ storage policy, from the source checkout with other writers paused. When a graph
 inspect the repository's other checkouts before creating one. Never edit another checkout's
 tracked graph. Before releasing a temporary checkout, inspect its pending requests and have
 the authorized parent validate and run `workspace flush` there. Verify pending is zero and
-the affected records are present. Keep unresolved work available for recovery.
+the affected records are present. Check the target checkout's own status. If status fails or
+the count is unknown, keep the checkout. A delayed write belongs to the original conversation
+and does not change its current question. When restoring, verify evidence against any changed
+checkout or code revision before reusing it.
 
 User argument (optional question id, topic, or task): `$ARGUMENTS`
 

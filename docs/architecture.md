@@ -15,6 +15,11 @@ There is no automatic replay of a Git revert.
 If a shared write is denied, compatible mutations are validated as apply requests and staged
 under the checkout's ignored `research/.graph/pending/`. Flush checks affected rows, honors
 explicit preconditions, and uses request IDs for replay. A conflict preserves the file.
+A replayed write is marked `deferred`. It remains eligible for result review reminders
+but cannot select a new question. An inaccessible pending directory makes `workspace status`
+fail and the `where` queue count null. A shared registration error blocks automatic fallback
+to a checkout snapshot and its old session log.
+
 Delivery receipts may also be cached locally during read-only handoffs. They cannot enable
 a new conversation. Remote clones and deleted, unacknowledged queues have no recovery guarantee.
 
@@ -194,6 +199,10 @@ See also: [Graph Model & Epistemic Principles](graph-model.md) · [Cross-Agent &
 
 Startup, compaction and the visual skills use the same branch projection. It includes the goal, stance, pending review, decisions, test criteria and evidence as available. The hook uses up to 1,500 bytes for this summary inside its 9,000-byte limit. Compact JSON trims peripheral history and map detail before the latest update and continuity rows. The agent follows omitted material through scoped reads. The latest user decision takes precedence over newer agent decisions.
 
-A same-session resume can use a short reminder when a prompt with the same native ID observed the same graph within 30 minutes, no subsequent write intervened and the entire reminder fits in 1,500 bytes. A legacy prompt without an owner cannot authorize this shortcut. This is a heuristic. The host does not attest to retained model context. Compaction and handoffs take the full path. After a 30-minute grace period, two research writes without any observed prompt since activation flag hook delivery as unconfirmed. This is a diagnostic for the agent, not evidence of a permission failure. Read-only commands do not repeatedly print it. A completely inactive hook cannot inject its own warning.
+In a Git checkout the prompt receipt includes a checkout identifier and HEAD. A changed
+checkout, changed HEAD, dirty tree or unknown code state triggers a warning and a full
+branch summary on resume or compaction.
+
+A same-session resume can otherwise use a short reminder when a prompt with the same native ID observed the same graph within 30 minutes, no subsequent write intervened and the entire reminder fits in 1,500 bytes. A legacy prompt without an owner cannot authorize this shortcut. This is a heuristic. The host does not attest to retained model context. Compaction and handoffs take the full path. After a 30-minute grace period, two research writes without any observed prompt since activation flag hook delivery as unconfirmed. This is a diagnostic for the agent, not evidence of a permission failure. Read-only commands do not repeatedly print it. A completely inactive hook cannot inject its own warning.
 
 `changed_since_previous_prompt` samples up to four updated records directly under the primary question from session logs. Summaries describe current records. Unlogged external edits and edits made by earlier plugin versions may lack attribution.

@@ -1292,7 +1292,7 @@ pub fn execute_with_origin(graph_path:&str,payload:&Value,dry_run:bool,in_conv:O
     let graph_key = base::realpath(Path::new(graph_path)).to_string_lossy().into_owned();
     let payload_hash = base::sha1_hex(base::dumps(&Value::Array(ops.clone()), true).as_bytes())[..16].to_string();
 
-    let origin=origin.unwrap_or_else(||if !dry_run && ops.iter().any(|v|v["op"]=="outcome"){crate::workspace::origin(graph_path)}else{Map::new()});
+    let origin=origin.unwrap_or_else(||if !dry_run && ops.iter().any(|v|matches!(v["op"].as_str(),Some("outcome"|"outcome_amend"))){crate::workspace::origin(graph_path)}else{Map::new()});
     // Pure read-only dry-run never touches disk (no `.graph/` creation or lock file).
     let _lock = if dry_run { None } else { Some(graph::lock_for(graph_path)?) };
     if let Some(ref rid) = request_id {
@@ -1613,6 +1613,7 @@ pub fn execute_with_origin(graph_path:&str,payload:&Value,dry_run:bool,in_conv:O
                 if let Some(new_body) = body_opt {
                     if new_body != target_o.text {
                         text_changed = true;
+                        crate::workspace::note_amendment(target_o, &origin);
                         target_o.text = new_body;
                     }
                 }

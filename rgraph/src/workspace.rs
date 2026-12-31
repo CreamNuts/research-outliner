@@ -65,8 +65,8 @@ fn store(tree: &Path) -> Option<PathBuf> {
     }
     Some(base::realpath(&common).join(STORE))
 }
-// A sandbox may permit reading a local snapshot while denying reads of
-// the common directory. Preserve local reads but never guess a write target.
+// Discovery may see a checkout snapshot when registration is inaccessible.
+// Both session lookup and graph reads must validate the target before use.
 fn registration(tree: &Path) -> Result<Option<PathBuf>> {
     let dot = tree.join(".git");
     if !dot.try_exists().map_err(|e| Error::os(&e, &dot))? {
@@ -78,7 +78,9 @@ fn registration(tree: &Path) -> Result<Option<PathBuf>> {
     }
     let live = s.join(SNAP);
     if s.is_symlink() || !live.is_file() || live.is_symlink() || s.join("research").is_symlink() {
-        return Err(Error::cli("공유 원본 확인 실패 · 스냅샷 쓰기 중단"));
+        return Err(Error::cli(
+            "공유 원본 확인 실패 · 이전 스냅샷으로 자동 전환하지 않습니다",
+        ));
     }
     Ok(Some(live))
 }
@@ -169,9 +171,51 @@ fn token() -> String {
         .as_bytes(),
     )
 }
+pub fn note_amendment(o: &mut graph::Outcome, origin: &Map<String, Value>) {
+    let revision = json!({"at":base::now_iso(),"origin":origin.get("origin")});
+    o.extra.insert("amended".into(), revision);
+}
+
+fn identity(t: &Path, head: &str) -> String {
+    format!(
+        "{}@{}",
+        base::sha1_hex(t.as_os_str().as_encoded_bytes()),
+        head
+    )
+}
+
+pub fn checkout(path: &str) -> Option<String> {
+    let t = tree_for(path)?;
+    Some(identity(&t, &git(&t, &["rev-parse", "--verify", "HEAD"])?))
+}
+
+pub fn code_warning(path: &str, seen: Option<&str>) -> Option<&'static str> {
+    let t = tree_for(path)?;
+    let state = code(&t);
+    let current = state["head"].as_str().map(|head| identity(&t, head));
+    (current.is_none() || current.as_deref()!=seen || state["dirty"]!=false)
+        .then_some("코드 상태가 달라졌거나 확인되지 않았습니다. 이전 결과를 재사용하기 전에 실행 환경과 근거를 대조하세요.")
+}
+
+fn pending_count(t: &Path) -> Result<usize> {
+    let dir = pending(t);
+    if dir.is_symlink() || dir.parent().unwrap().is_symlink() || t.join("research").is_symlink() {
+        return Err(Error::cli("대기 폴더 링크 거부"));
+    }
+    match fs::read_dir(&dir) {
+        Err(e) if e.kind() == std::io::ErrorKind::NotFound => Ok(0),
+        Err(e) => Err(Error::os(&e, &dir)),
+        Ok(mut entries) => {
+            entries.try_fold(0, |n, e| e.map(|_| n + 1).map_err(|e| Error::os(&e, &dir)))
+        }
+    }
+}
+
 pub fn pending_notice(path: &str) -> Option<String> {
     let t = tree_for(path)?;
-    let n = fs::read_dir(pending(&t)).ok()?.count();
+    let Ok(n) = pending_count(&t) else {
+        return Some("대기 요청 확인 실패 · 작업 폴더 삭제 금지".into());
+    };
     (n>0).then(||format!("미반영 요청 {n}건 · 작업 폴더 삭제 전 권한 있는 에이전트가 대기 파일 검토 후 workspace flush 및 결과 확인"))
 }
 fn pending(t: &Path) -> PathBuf {
@@ -179,12 +223,13 @@ fn pending(t: &Path) -> PathBuf {
 }
 pub fn status(path: &str) -> Option<Value> {
     let t = tree_for(path)?;
-    let shared = active(&t).is_some();
+    Some(status_for(&t, path, pending_count(&t).ok()))
+}
+fn status_for(t: &Path, path: &str, count: Option<usize>) -> Value {
+    let shared = active(t).is_some();
     let snapshot = graph::file_fingerprint(&t.join(SNAP).to_string_lossy());
-    Some(
-        json!({"code":code(&t),"shared":shared,"snapshot_matches":snapshot.as_ref().map(|s|Some(s)==graph::file_fingerprint(path).as_ref()),
-        "pending":fs::read_dir(pending(&t)).ok().map(|d|d.count()).unwrap_or_default()}),
-    )
+    json!({"code":code(t),"shared":shared,"snapshot_matches":snapshot.as_ref().map(|s|Some(s)==graph::file_fingerprint(path).as_ref()),
+        "pending":count})
 }
 fn write(path: &Path, bytes: &[u8]) -> Result<()> {
     let tmp = path.with_extension(format!("tmp-{}", token()));
@@ -219,7 +264,7 @@ fn copy(src: &Path, dst: &Path) -> Result<()> {
     Ok(())
 }
 fn read(p: &Path) -> Result<graph::Graph> {
-    let g = graph::load(&p.to_string_lossy())?;
+    let g = graph::load_snapshot(&p.to_string_lossy())?;
     g.ensure_clean()?;
     if g.schema != graph::SCHEMA {
         return Err(Error::cli("그래프 스키마 불일치"));
@@ -475,6 +520,7 @@ fn replay(p: &Path, path: &str) -> Result<()> {
             path,
             &key,
             crate::sessions::New::Write {
+                deferred: true,
                 ids: &result.touched_ids,
                 primary: result.primary_id.as_deref(),
                 hash: result.after_hash.as_deref(),
@@ -487,7 +533,7 @@ fn replay(p: &Path, path: &str) -> Result<()> {
 }
 fn flush(t: &Path, path: &str) -> Result<()> {
     let dir = pending(t);
-    if !dir.exists() {
+    if pending_count(t)? == 0 {
         return Ok(());
     }
     if dir.is_symlink() || dir.parent().unwrap().is_symlink() || t.join("research").is_symlink() {
@@ -526,7 +572,11 @@ pub fn run(action: &str) -> Result<i32> {
     }
     println!(
         "{}",
-        json!(status(&resolve(&t.join(SNAP)).to_string_lossy()))
+        status_for(
+            t,
+            &resolve(&t.join(SNAP)).to_string_lossy(),
+            Some(pending_count(t)?)
+        )
     );
     Ok(0)
 }

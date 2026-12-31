@@ -9,4 +9,4 @@
 3. 주장 변화는 add claim --supported-by 또는 --weakened-by <work#oN>. 상태는 근거에 맞추고 교체는 --replaces "id:이유".
 4. 결정은 add decision --why "대상·조건·이유" --on <id>. 사용자 승인만 --by user, 미결은 --status pending.
 5. 결과를 낸 턴에 답하기 전 연결을 확인하고 `CLI position <q> "입장" --covers work#o1@hash` (유지는 문장 대신 --hold). 읽은 결과만 지정하고 상위 질문은 방향·단계가 바뀔 때 갱신합니다.
-워크트리 이동·삭제 전 CLI workspace status 확인. 미반영 요청은 권한 있는 주 에이전트가 검토 후 workspace flush로 반영하고 검증합니다.
+워크트리 이동·삭제 전 해당 트리의 CLI workspace status 확인. 조회 실패 시 삭제 금지. 미반영 요청은 권한 있는 주 에이전트가 검토 후 workspace flush로 반영하고 검증합니다.

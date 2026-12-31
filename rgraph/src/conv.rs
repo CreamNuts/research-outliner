@@ -185,10 +185,12 @@ impl Caller {
         Caller { thread: thread_from_env(), native, roots: vec![base::cwd()] }
     }
 
-    /// The keys this caller's conversation may have: its thread's, then its own session's. The
-    /// first is the conversation it starts when it switches research mode on.
+    /// A supplied thread is authoritative even if the host reuses a native ID.
     pub fn keys(&self) -> Vec<Key> {
-        self.thread.as_deref().and_then(Key::thread).into_iter().chain(self.native.as_ref().map(Key::native)).collect()
+        match &self.thread {
+            Some(thread) => Key::thread(thread).into_iter().collect(),
+            None => self.native.as_ref().map(Key::native).into_iter().collect(),
+        }
     }
 }
 

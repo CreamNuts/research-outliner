@@ -59,6 +59,10 @@ Multi-agent hosts frequently run agent shell commands inside a filesystem sandbo
 
 ### Project-local fallback discovery (`sessions::find`)
 
+When T3 supplies a thread ID, only that thread can resume or close its session. Native
+aliases still support hooks with no thread ID. Plain `off` closes the conversation on
+all discoverable graphs in the workspace. Use `off --graph <path>` to close just one.
+
 1. Resolve the current project first. Only accept pointers within that scope or an explicit binding for this working directory and conversation. A Git subdirectory can discover the root graph without crossing a repository boundary.
 2. Project-local discovery works with an empty cache or read-only home. The session lookup proceeds as follows.
    - Scans `caller.roots` (`cwd` and Antigravity's `workspacePaths`) for `graph.jsonl` files declaring `research-graph/v3`, bounded to `MAX_DEPTH = 3`, `MAX_DIRS = 300`, `MAX_ENTRIES = 1,000`, skipping heavy build/data directories (`node_modules`, `__pycache__`, `venv`, `.venv`, `site-packages`, `target`, `dist`, `build`, `data`, `runs`).

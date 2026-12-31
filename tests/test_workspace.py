@@ -237,3 +237,102 @@ class Workspace(agents.AgentCase):
         self.assertNotEqual(self.rgraph("workspace","flush").returncode, 0)
         self.assertEqual(json.loads(self.cli("workspace","status"))["pending"],1)
         self.assertIn("peer change",self.live.read_text())
+
+    def test_native_reuse_cannot_enter_or_disable_another_thread(self):
+        self.on("data-q", session=agents.C, thread=agents.T)
+        for graph in ([], ["--graph", self.graph]):
+            self.assertIsNone(json.loads(self.rgraph("where", "--json", session=agents.C,
+                                                     thread="other").stdout)["session"])
+            self.rgraph("off", *graph, session=agents.C, thread="other")
+            self.assertEqual(json.loads(self.cli("where", "--json"))["session"]["primary_focus"], "data-q")
+            shutil.rmtree(self.home, ignore_errors=True)
+
+    def test_off_across_graphs_survives_cache_loss(self):
+        self.on("data-q", session=agents.C, thread=agents.T)
+        second = self.project / "other/graph.jsonl"
+        second.parent.mkdir()
+        shutil.copy(self.graph, second)
+        self.on("model-q", "--graph", str(second), session=agents.C, thread=agents.T)
+        self.cli("off")
+        shutil.rmtree(self.home, ignore_errors=True)
+        for cwd in (self.project, second.parent):
+            r = self.hook("session-start", self.claude(agents.C, "SessionStart", source="compact",
+                                                     cwd=str(cwd)), thread=agents.T)
+            self.assertEqual(r.stdout, "")
+
+    def test_inaccessible_store_cannot_reopen_stale_session(self):
+        self.trees()
+        self.on("data-q", session=agents.C, thread=agents.T)
+        self.cli("workspace", "share")
+        self.cli("off")
+        store = self.live.parent.parent
+        store.chmod(0)
+        try:
+            self.assertNotEqual(self.rgraph("where", "--json", thread=agents.T).returncode, 0)
+            r = self.hook("session-start", self.claude(agents.C, "SessionStart", source="compact"),
+                          thread=agents.T)
+            self.assertEqual((r.returncode, r.stdout), (0, ""))
+        finally:
+            store.chmod(0o700)
+        self.assertIsNone(json.loads(self.cli("where", "--json"))["session"])
+
+    def test_pending_unreadable_and_delayed_focus(self):
+        self.trees()
+        self.on("data-q", session=agents.C, thread=agents.T)
+        self.cli("workspace", "share")
+        lock = self.live.parent / ".graph/lock"
+        lock.touch()
+        lock.chmod(0o400)
+        try:
+            r = self.rgraph("outcome", "fetch-more-stations", "Delayed.", thread=agents.T)
+            self.assertIn("대기 중", r.stderr)
+        finally:
+            lock.chmod(0o600)
+        queue = self.project / "research/.graph/pending"
+        queue.chmod(0)
+        try:
+            self.assertNotEqual(self.rgraph("workspace", "status").returncode, 0)
+            self.assertIsNone(json.loads(self.cli("where", "--json"))["workspace"]["pending"])
+        finally:
+            queue.chmod(0o700)
+        self.cli("on", "root-q")
+        self.cli("workspace", "flush")
+        j = json.loads(self.cli("where", "--json", "--compact"))
+        self.assertEqual(j["session"]["primary_focus"], "root-q")
+        self.assertIn("fetch-more-stations", self.hook("prompt", self.claude(
+            agents.C, "UserPromptSubmit", prompt="continue"), thread=agents.T).stdout)
+
+    def test_resume_checks_code_even_with_identical_graph(self):
+        self.trees()
+        self.on("data-q", session=agents.C, thread=agents.T)
+        self.cli("workspace", "share")
+        self.hook("prompt", self.claude(agents.C, "UserPromptSubmit", prompt="next"), thread=agents.T)
+        def resume(cwd):
+            return self.context(self.hook("session-start", self.claude(
+                agents.C, "SessionStart", source="resume", cwd=str(cwd)), thread=agents.T))
+        self.assertIn("변경 없음", resume(self.project))
+        self.assertIn("코드", resume(self.peer))
+        (self.project / "modified").touch()
+        self.assertIn("코드", resume(self.project))
+
+    def test_amendment_provenance(self):
+        self.trees()
+        self.cli("on", "data-q")
+        self.cli("workspace", "share")
+        self.cli("outcome", "fetch-more-stations", "Initial.")
+        def outcome():
+            j = json.loads(self.cli("where", "--json", "--compact", cwd=self.peer))
+            return next(w for w in j["focus"][0]["running"] if w["id"]=="fetch-more-stations")["outcomes"][-1]
+        original = outcome()
+        self.cli("outcome", "fetch-more-stations", "Correction.", "--amend", "o1", cwd=self.peer)
+        changed = outcome()
+        self.assertEqual(original["origin"], changed["origin"])
+        self.assertNotEqual(changed["amended"]["origin"]["tree"], original["origin"]["tree"])
+        self.cli("apply", payload={"ops":[{"op":"outcome_amend","work":"fetch-more-stations",
+                                           "target":"o1","text":"Edited again."}]})
+        self.assertEqual(original["origin"]["tree"], outcome()["amended"]["origin"]["tree"])
+
+    def test_show_typo_explains_both_errors(self):
+        r = self.rgraph("outcome", "try-gbm", "Result.", "--show", "supports:plot.png:text")
+        self.assertEqual(r.returncode, 2)
+        self.assertIn('--shows "supports|', r.stderr)

@@ -326,6 +326,7 @@ fn call_apply(args: &Map<String, Value>) -> Result<String> {
                 &graph_path,
                 key,
                 New::Write {
+                    deferred: false,
                     maintenance,
                     outcomes: &res.outcomes,
                     ids: &res.touched_ids,
