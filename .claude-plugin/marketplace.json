@@ -7,7 +7,7 @@
   "plugins": [
     {
       "name": "research",
-      "description": "Research mode for a conversation: /research:research-start, research/graph.jsonl CLI + hooks, /research:research-where visual compass, and /research:research-explain 4-act visual explainer.",
+      "description": "Start with /research:research-start. The agent tracks decisions and evidence across context resets. Use /research:research-where for the current direction and /research:research-explain for a focused explanation.",
       "category": "productivity",
       "source": "./plugin"
     }

@@ -606,11 +606,11 @@ pub fn scope(g: &Graph, qid: &str, budget: Option<usize>) -> Result<(String, Vec
         if !unreviewed.is_empty() {
             let ids: Vec<String> = unreviewed.iter().take(5).map(|(w, idx, o)| format!("`{}`", o.qualified_ref(&w.id, *idx))).collect();
             head.push(format!(
-                "검토 대기 결과 {}개: {}{} — 입장을 고치거나 `rgraph position {} --hold`",
+                "검토 대기 결과 {}개: {}{} — 검토 후 `rgraph position {} --hold --covers {}` 또는 같은 범위로 새 입장",
                 unreviewed.len(),
                 ids.join(", "),
                 if unreviewed.len() > ids.len() { " …" } else { "" },
-                q.id
+                q.id, g.review_refs(q)
             ));
         } else if let Some(latest) = g.effective_stale_date(q) {
             head.push(format!("입장 이후의 하위 결과 있음 (최신 {latest}) — position 갱신 필요"));
@@ -662,7 +662,10 @@ pub fn scope(g: &Graph, qid: &str, budget: Option<usize>) -> Result<(String, Vec
         rs.iter().copied().filter(|r| r.kind == kind && pred(r)).collect()
     };
     let pending = newest_first(of("Decision", &|r| r.status == "pending"));
-    let decided = newest_first(of("Decision", &|r| r.status != "pending"));
+    let mut decided = newest_first(of("Decision", &|r| r.status != "pending"));
+    if let Some(i) = decided.iter().position(|d| d.status=="made" && d.by.as_deref()==Some("user")) {
+        decided[..=i].rotate_right(1);
+    }
     let running = newest_active(of("Work", &|r| r.status == "running"));
     let planned = newest_first(of("Work", &|r| r.status == "planned"));
     let works_all: Vec<&Record> = rs.iter().copied().filter(|r| r.kind == "Work").collect();
@@ -1222,6 +1225,46 @@ fn format_record(g: &Graph, r: &Record, full: bool) -> String {
     if let Some(i) = &r.in_conv {
         lines.push(format!("  - in: {i}"));
     }
+    if r.kind == "Claim" {
+        let evidence = g.claim_evidence(&r.id);
+        for dir in ["supports", "weakens"] {
+            let matching: Vec<_> = evidence.iter().filter(|e| e.3 == dir).collect();
+            let cap = if full { matching.len() } else { 3 };
+            for (w,i,o,_) in matching.iter().take(cap) {
+                lines.push(format!("  - {dir} `{}` ({}): {}", o.qualified_ref(&w.id,*i), o.at, if full { o.text.clone() } else { cut(&o.text,100) }));
+            }
+            if matching.len() > cap { lines.push(format!("  - {dir} {}건 더 — rgraph show {} --full", matching.len()-cap, r.id)); }
+        }
+    }
+    if r.kind == "Question" {
+        let mut history = Vec::new();
+        for node in std::iter::once(r).chain(g.under(&r.id)) {
+            if node.kind == "Decision" {
+                let targets = if node.on.is_empty() { String::new() } else { format!(" (on: {})",node.on.join(", ")) };
+                let why = node.why.as_deref().unwrap_or("이유 미기록");
+                let prose = if full { format!("{} — {why}",node.text) } else { format!("{} — {}",cut(&node.text,80),cut(why,90)) };
+                history.push((node.at.as_str(),node.line,format!("{} {} [{} / {}]{targets} {prose}",node.at,node.id,node.status,
+                    node.by.as_deref().unwrap_or("미기록"))));
+            }
+            for old in &node.replaces {
+                history.push((node.at.as_str(),node.line,format!("{} {} → {} — {}",node.at,old.id,node.id,old.why.as_deref().unwrap_or("이유 미기록"))));
+            }
+        }
+        history.sort_by_key(|e| (e.0,e.1));
+        let skip = if full {0} else {history.len().saturating_sub(4)};
+        if skip > 0 {
+            if let Some(user) = g.under(&r.id).into_iter().filter(|d| d.kind=="Decision" && d.status=="made" && d.by.as_deref()==Some("user"))
+                .max_by_key(|d| (&d.at,d.line)) {
+                if let Some(i) = history.iter().position(|entry| entry.1==user.line).filter(|i| *i<skip) {
+                    history[i..=skip].rotate_left(1);
+                }
+            }
+        }
+        if skip>0 { lines.push(format!("  - 이전 결정·교체 {skip}건 생략 — rgraph show {} --full",r.id)); }
+        for (_,_,entry) in history.into_iter().skip(skip) {
+            lines.push(format!("  - 결정·교체: {}",entry));
+        }
+    }
     let pos_skip = if full { 0 } else { r.positions.len().saturating_sub(SHOW_MAX_HISTORY) };
     if pos_skip > 0 {
         lines.push(format!("  - … 이전 position {pos_skip}건 생략 — rgraph show {} --full", r.id));
@@ -1383,6 +1426,69 @@ pub fn rules_compact(rgraph: &str, graph: &str, question: Option<&str>, prefix: 
 const MIN_FOCUS_SCOPE: i64 = 500;
 const MIN_EARLIER_SCOPE: i64 = 1200;
 
+/// A bounded reading of the same branch for startup, recovery and both visual skills.
+pub fn continuity(g: &Graph, id: &str) -> Vec<String> {
+    let Some(q) = g.get(id) else { return Vec::new() };
+    let mut records = g.under(id);
+    records.sort_by(|a,b| (b.latest_date(),b.latest_ts(),b.line).cmp(&(a.latest_date(),a.latest_ts(),a.line)));
+    let mut rows = Vec::new();
+    let decision = |d: &Record, tag: &str| format!("{tag} {} {} · {} — {}", d.at, d.id, d.text,
+        d.why.as_deref().unwrap_or("이유 미기록"));
+    if let Some(d) = records.iter().find(|d| d.kind=="Decision" && d.status=="made" && d.by.as_deref()==Some("user")) {
+        rows.push(decision(d, "사용자 결정"));
+    }
+    rows.push(format!("현재 질문 · {}", cut(&q.text,60)));
+    let waiting = g.unreviewed_direct_outcomes(q);
+    if let Some((w,i,o)) = waiting.first() {
+        rows.push(format!("검토 대기 {}건 · {} {}", waiting.len(), o.qualified_ref(&w.id,*i),cut(&o.text,60)));
+    }
+    let work = ["running","planned","done"].into_iter().find_map(|status|
+        records.iter().find(|r| r.kind=="Work" && r.status==status));
+    if let Some(w) = work {
+        rows.push(format!("{} {} 판정 · {}",w.status,w.id,w.expect.as_deref().unwrap_or("미기록")));
+    }
+    for dir in ["weakens","supports"] {
+        if let Some((w,i,o)) = records.iter().filter(|w| w.kind=="Work").flat_map(|w| w.outcomes.iter().enumerate().map(move |(i,o)| (*w,i,o)))
+            .filter(|(_,_,o)| o.bears.iter().any(|b| b.dir==dir))
+            .max_by_key(|(w,i,o)| (&o.at,&o.ts,w.line,*i)) {
+            let claim = o.bears.iter().find(|b| b.dir==dir).unwrap();
+            rows.push(format!("{} {dir} {} · {}",o.qualified_ref(&w.id,i),claim.claim,cut(&o.text,65)));
+        }
+    }
+    if let Some((r,old)) = std::iter::once(q).chain(records.iter().copied()).find_map(|r| r.replaces.first().map(|x|(r,x))) {
+        rows.push(format!("교체 {} → {} · {}",old.id,r.id,cut(old.why.as_deref().unwrap_or("이유 미기록"),65)));
+    }
+    if let Some(w) = work {
+        rows.push(format!("{} 이유 · {}",w.id,cut(w.need.as_deref().unwrap_or("미기록"),65)));
+        if let Some(prev) = w.uses.first().and_then(|id| g.get(id)) {
+            rows.push(format!("선행 근거 {} · {}",prev.id,cut(&prev.text,60)));
+        }
+    }
+    if let Some(d) = records.iter().find(|d| d.kind=="Decision" && d.status=="pending") {
+        rows.push(decision(d,"결정 대기"));
+    }
+    rows.push(stance(g,q,50));
+    if let Some(root) = g.ancestors(id).first().filter(|r| r.id != id) {
+        rows.push(format!("목표 · {}", cut(&root.text,60)));
+    }
+    rows
+}
+
+pub fn recovery(g: &Graph, id: &str, budget: usize) -> String {
+    let rows = continuity(g,id);
+    let limit = budget.min(1500);
+    if rows.join("\n").len() <= limit { return rows.join("\n"); }
+    let mut out = format!("일부 생략 · 판단 전 rgraph scope {id} 및 필요한 show로 원문 확인");
+    if out.len()>limit { return String::new(); }
+    for row in rows {
+        if out.len()+1+row.len() <= limit {
+            out.push('\n');
+            out.push_str(&row);
+        }
+    }
+    out
+}
+
 pub fn mode_context(g: &Graph, rgraph: &str, prefix: &str, questions: &[String], others: &[String], budget: usize) -> String {
     let head = rules_compact(rgraph, &g.path, questions.first().map(String::as_str), prefix);
     if size(&head) >= budget {
@@ -1401,8 +1507,16 @@ pub fn mode_context(g: &Graph, rgraph: &str, prefix: &str, questions: &[String],
         parts.push(branch_choice(g, others, room.max(0) as usize));
         return parts.join("\n\n");
     }
+    // Leave the focused scope enough space for results, decisions and active works.
+    // In crowded sessions those sections already supply most of the summary.
+    let reserve = (room - 1300).clamp(800, 3500);
+    let summary = recovery(g, all_qs[0], (room - reserve).max(0) as usize);
+    if !summary.is_empty() {
+        room -= size(&summary) as i64 + 2;
+        parts.push(summary);
+    }
     let map = outline(g, SIDE_MAP_BUDGET, MapView::Questions);
-    if size(&map) as i64 + 2 <= room {
+    if size(&map) as i64 + 2 + 3000 <= room {
         room -= size(&map) as i64 + 2;
         parts.push(map);
     }

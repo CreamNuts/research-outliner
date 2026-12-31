@@ -12,6 +12,12 @@ Current deterministic graph snapshot for this conversation:
 
 !`rgraph where --json --compact 2>&1`
 
+Compare `workspace.code` with each relevant outcome's `origin` when available.
+Check evidence in the executing checkout. A different HEAD, a dirty tree or missing provenance
+requires verification before attributing an older result to the current code. A missing figure
+does not erase its recorded result. Exclude pending writes from confirmed results. Surface
+these distinctions only when they affect the answer, without exposing local paths.
+
 User note / format request: `$ARGUMENTS`
 
 If the snapshot line above is still a command and not its output (Codex and Antigravity do not run it), or it
@@ -24,6 +30,10 @@ Never pipe `rgraph where --json` through `head` or `tail` (truncating JSON break
 truncates stdout, redirect to a per-invocation file such as `<graph dir>/.graph/where.json` (or `where-<short>.json`
 using the session short id when another session is active) and read it with your file-reading tool (never `cat` in
 shell); use `rgraph show <id>` or `rgraph scope <qid>` when you need full details on a single record.
+
+## Shared research context
+
+Use `session.primary_focus` and `continuity` for the same branch as the recovery hook. Confirm stale positions against pending results. Treat linked earlier attempts as context, never as a change of focus. When budget trimming removes a needed reason, read only `rgraph show <question>` (decision and replacement history), `rgraph show <claim>` (evidence in both directions) or the relevant Work. Never infer approval from a pending Decision or adoption from a supported Claim. A structural error means the graph cannot support a conclusion. Surface the error and use only clearly marked independent evidence.
 
 ## Goal
 
@@ -49,6 +59,12 @@ The dashboard is about **this conversation first**: mark every stepper node, car
 ## Dashboard layout (4 distinct visual roles — NO narrative walls)
 
 Write all labels and summaries in the user's language (default Korean when the user writes in Korean), using plain natural language and 1–3 key numbers at most (never log dumps).
+
+Use the following information inside the four existing blocks, replacing redundant prose.
+- Show one direction change as previous attempt → recorded reason → current test, based on `replaces`, `uses`, `need` and Decision `why`. If the reason is missing, say 이유 미기록. A link alone gives no causal explanation.
+- Mark up to two relevant changes from `changed_since_previous_prompt` as updated records since the prior prompt. The field is sampled from logged writes and may be omitted. Never claim it is a complete diff since the last dashboard.
+- Pair an observed value with its recorded `expect` on the same sample and unit. Identify contrary evidence beside supporting evidence, and label stale or partially reviewed conclusions. Do not infer that a criterion was registered before results unless the timing is established.
+- Put the decision reason and the consequence of waiting beside the question when known. Distinguish user decisions from agent conclusions using `by`, `status`, and `on`. If `prompt_hook_unconfirmed`, recover missing context internally. Mention only unresolved uncertainty that affects the research decision.
 
 1. **Hero + Milestone Stepper (Top)**
    - **Root question** in 1 concise line (lead with root `title` + 1-line `text`).
@@ -81,7 +97,7 @@ Write all labels and summaries in the user's language (default Korean when the u
      - **Next gate / active purpose**: comparison arms & pass/reject criteria (`need` / `expect` of the active `running` or next `planned` Work, plus live unrecorded goal if any).
      - **`pending_decisions`** of the primary focus waiting on the user (or `project_pending` when there is no focus; note `+k` when `pending_omitted` or `project_pending_omitted` is set).
      - **`other_sessions`** if active (highlight `overlap: true` with a `--warning` pill).
-     - **`wrap`** reminders (missing/stale `position`, `running` Work without `outcome`) as a compact 1-line warning footer.
+     - **`wrap`** items are your work, not the user's. Read the named results before reviewing them. Use the exact hashed covers only for evidence actually checked. If the graph changed, re-read the affected records. Surface only unresolved research questions.
 
 ## Output format
 
@@ -94,6 +110,6 @@ Write all labels and summaries in the user's language (default Korean when the u
     - Leave `html`, `body`, and the outer wrapper with **no background color, no outer card/border, no banner title, no side padding**.
     - Never use `vh` units or `height: 100%` on `html` or `body`. Let content determine height; use fluid CSS Grid/Flexbox so desktop (`728px`) stays near **~750px height** and mobile (`~360px`) stacks cleanly without horizontal overflow.
   - Call `html_preview` first to check visual balance, zero repetition, and exact `contentHeight` (if `contentHeight` exceeds ~850px on a normal project, tighten copy/padding and preview again), then call `html_render` with that height.
-  - Do **not** restate or summarize the diagram in prose after `html_render`. Only add 1–2 short lines if there is a concrete `wrap` action or pending decision to ask the user about.
+  - Do **not** restate or summarize the diagram in prose after `html_render`. Only add 1–2 short lines if there is a pending decision to ask the user about.
 - **Outside T3 Code (no `html_render` and no file export requested):**
   - Emit a compact 4-block Markdown summary (Milestone stepper line → Branch table with `title` → 0–4 KPI bullets → Next Gate/Open Loops) plus a concise Mermaid `flowchart LR` stepper.

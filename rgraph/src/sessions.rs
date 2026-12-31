@@ -41,11 +41,11 @@ pub enum New<'a> {
     /// the current session ended
     Ended,
     Read(&'a [String]),
-    Write { ids: &'a [String], primary: Option<&'a str>, hash: Option<&'a str> },
+    Write { maintenance: bool, outcomes: &'a [String], ids: &'a [String], primary: Option<&'a str>, hash: Option<&'a str> },
     /// the last prompt the hooks handled ("changed since" starts here); `input` is a hash of the
     /// user's input where the agent asks before every model call (Antigravity); `hash` is the
     /// graph file fingerprint observed at this prompt.
-    Seen { input: Option<&'a str>, hash: Option<&'a str> },
+    Seen { owner: Option<&'a Native>, input: Option<&'a str>, hash: Option<&'a str> },
     /// a write-gap reminder pulse (or periodic rules/syntax refresh); separate from `seen` so it
     /// never advances `since()` or masks external changes.
     Nudge { gap: bool, rules: bool, syntax: bool },
@@ -85,7 +85,9 @@ impl New<'_> {
             New::Read(ids) => {
                 m.insert("ids".into(), json!(ids));
             }
-            New::Write { ids, primary, hash } => {
+            New::Write { ids, primary, hash, maintenance, outcomes } => {
+                if *maintenance { m.insert("maintenance".into(), json!(true)); }
+                if !outcomes.is_empty() { m.insert("outcomes".into(), json!(outcomes)); }
                 m.insert("ids".into(), json!(ids));
                 if ids.len() > 1 {
                     if let Some(p) = primary.filter(|s| !s.is_empty()) {
@@ -96,7 +98,8 @@ impl New<'_> {
                     m.insert("hash".into(), json!(h));
                 }
             }
-            New::Seen { input, hash } => {
+            New::Seen { owner, input, hash } => {
+                native(&mut m, *owner);
                 m.insert("input".into(), json!(input));
                 if let Some(h) = hash {
                     m.insert("hash".into(), json!(h));
@@ -123,6 +126,8 @@ pub struct Event {
     pub e: String,
     pub ids: Vec<String>,
     pub primary: Option<String>,
+    pub maintenance: bool,
+    pub outcomes: Vec<String>,
     pub question: Option<String>,
     pub graph: Option<String>,
     pub native: Option<Native>,
@@ -153,6 +158,8 @@ impl Event {
             e: e.to_string(),
             ids,
             primary: text("primary"),
+            maintenance: v["maintenance"].as_bool().unwrap_or(false),
+            outcomes: v["outcomes"].as_array().into_iter().flatten().filter_map(Value::as_str).map(String::from).collect(),
             question: text("question"),
             graph: text("graph"),
             native,
@@ -208,9 +215,30 @@ pub fn make_dir(graph: &str, file: &Path) -> Result<()> {
 
 pub fn append(graph: &str, key: &Key, ev: New) -> Result<()> {
     let p = log_path(graph, key);
-    make_dir(graph, &p)?;
+    // Serialize the cutover with writers still targeting the original checkout.
+    let path=Path::new(graph);
+    let _events=if path.parent().and_then(Path::parent).is_some_and(|t|t.join(".git").exists() && t.join("research/graph.jsonl")==path){
+        let lock=state_dir(graph).join("events.lock");
+        make_dir(graph,&lock)?;
+        let guard=base::lock(&lock)?;
+        crate::workspace::check_target(path)?;
+        Some(guard)
+    }else{None};
+    let line=format!("{}\n",ev.line());
+    let result=append_line(graph,&p,&line);
+    if result.as_ref().is_err_and(|e|e.kind=="PermissionError") && matches!(ev,New::Joined{..}|New::Seen{..}|New::Nudge{..}|New::Ended) {
+        if let Some(local)=crate::workspace::local_session(graph,key){
+            let snapshot=crate::workspace::evidence(graph);
+            return append_line(&snapshot.to_string_lossy(),&local,&line);
+        }
+    }
+    result
+}
+
+fn append_line(graph:&str,p:&Path,line:&str)->Result<()> {
+    make_dir(graph, p)?;
     let mut fh = OpenOptions::new().create(true).append(true).open(&p).map_err(|e| Error::os(&e, &p))?;
-    fh.write_all(format!("{}\n", ev.line()).as_bytes()).map_err(|e| Error::os(&e, &p))
+    fh.write_all(line.as_bytes()).map_err(|e| Error::os(&e, &p))
 }
 
 pub fn read_log(path: &Path) -> Vec<Event> {
@@ -242,7 +270,27 @@ fn native_pointer(n: &Native) -> PathBuf {
     home().join("sessions").join(&n.id)
 }
 
+fn binding(root:&Path,key:&Key)->PathBuf{
+    home().join("bindings").join(base::sha1_hex(base::realpath(root).as_os_str().as_encoded_bytes())).join(key.file_name())
+}
+pub fn bind_explicit(graph:&str,key:&Key){
+    write_pointer(&binding(&base::cwd(),key),&Found{graph:graph.into(),key:key.clone()});
+}
 pub fn find(caller: &Caller) -> Option<Found> {
+    if caller.keys().is_empty(){return None;}
+    let mut graphs: IndexSet<String> = caller.roots.iter().flat_map(|r| graph::find_under(r))
+        .map(|p| base::realpath(&p).to_string_lossy().into_owned()).collect();
+    for root in &caller.roots {
+        // An already active conversation still needs a corruption diagnostic.
+        let p=base::realpath(root).join("research/graph.jsonl");
+        if p.is_file() {graphs.insert(crate::workspace::resolve(&p).to_string_lossy().into_owned());}
+        for key in caller.keys(){
+            if let Some(f)=read_pointer(&binding(root,&key),None).filter(|f|f.key==key) {
+                let path=crate::workspace::resolve(Path::new(&f.graph));
+                if path.is_file(){graphs.insert(path.to_string_lossy().into_owned());}
+            }
+        }
+    }
     let mut cands: Vec<Found> = Vec::new();
     let mut push_unique = |f: Found| {
         if !cands.iter().any(|x| x.graph == f.graph && x.key == f.key) {
@@ -250,16 +298,16 @@ pub fn find(caller: &Caller) -> Option<Found> {
         }
     };
     if let Some(f) = caller.thread.as_deref().and_then(thread_pointer).and_then(|p| read_pointer(&p, None)) {
-        if Path::new(&f.graph).exists() {
+        if graphs.contains(&f.graph) {
             push_unique(f);
         }
     }
     if let Some(f) = caller.native.as_ref().and_then(|n| read_pointer(&native_pointer(n), Some(&n.id))) {
-        if Path::new(&f.graph).exists() {
+        if graphs.contains(&f.graph) {
             push_unique(f);
         }
     }
-    for f in beside_graphs_all(caller) {
+    for f in beside_graphs_all(caller, graphs) {
         push_unique(f);
     }
     if cands.is_empty() {
@@ -298,13 +346,12 @@ pub fn find(caller: &Caller) -> Option<Found> {
     Some(ranked.into_iter().next().unwrap().2)
 }
 
-fn beside_graphs_all(caller: &Caller) -> Vec<Found> {
+fn beside_graphs_all(caller: &Caller, graphs: IndexSet<String>) -> Vec<Found> {
     let keys = caller.keys();
     if keys.is_empty() {
         return Vec::new();
     }
-    let graphs: IndexSet<String> =
-        caller.roots.iter().flat_map(|r| graph::find_under(r)).map(|p| base::realpath(&p).to_string_lossy().into_owned()).collect();
+
     let mut out = Vec::new();
     for graph in graphs {
         let acted = caller.native.as_ref().and_then(|n| fs::read_to_string(alias(&graph, n)).ok()).and_then(|k| Key::parse(base::strip(&k)));
@@ -383,13 +430,21 @@ impl Session {
         self.events.iter().rev().find(|e| e.e == "seen" || e.e == "on").map(|e| e.t.as_str())
     }
 
-    pub fn has_acted(&self, n: &Native) -> bool {
-        self.key.legacy().as_ref() == Some(n)
-            || self.events.iter().any(|e| (e.e == "on" || e.e == "joined") && e.native.as_ref() == Some(n))
+    pub fn hook_unconfirmed(&self) -> bool {
+        let mut writes = 0;
+        for e in self.events.iter().rev() {
+            match e.e.as_str() {
+                "seen" => return false,
+                "joined" | "on" => break,
+                "write" if !e.maintenance => writes += 1,
+                _ => {}
+            }
+        }
+        writes >= 2 && base::minutes_since(self.latest_mode_t()) >= 30.0
     }
 
     pub fn seen_input(&self) -> Option<&str> {
-        self.events.iter().rev().find(|e| e.e == "seen").and_then(|e| e.input.as_deref())
+        self.events.iter().rev().take_while(|e| !MODE_EVENTS.contains(&e.e.as_str())).find(|e| e.e == "seen").and_then(|e| e.input.as_deref())
     }
 
     pub fn last_seen_t(&self) -> Option<&str> {
@@ -410,7 +465,7 @@ impl Session {
 
     /// Write-gap telemetry since the latest `write` or `on` event, used by the reminder pulse.
     pub fn write_gap(&self) -> WriteGap<'_> {
-        let base_idx = self.events.iter().rposition(|e| e.e == "write" || e.e == "on");
+        let base_idx = self.events.iter().rposition(|e| (e.e == "write" && !e.maintenance) || e.e == "on");
         let tail = match base_idx {
             Some(i) => &self.events[i + 1..],
             None => &self.events[..],
@@ -457,7 +512,7 @@ impl Session {
     /// Ids this conversation read or wrote, most recent first, each once.
     pub fn ids(&self, kind: &str) -> Vec<String> {
         let mut out: IndexSet<String> = IndexSet::new();
-        for e in self.events.iter().rev().filter(|e| e.e == kind) {
+        for e in self.events.iter().rev().filter(|e| e.e == kind && !e.maintenance) {
             out.extend(e.ids.iter().cloned());
         }
         out.into_iter().collect()
@@ -465,7 +520,15 @@ impl Session {
 }
 
 pub fn load_session(graph: &str, key: &Key) -> Session {
-    Session { key: key.clone(), events: read_log(&log_path(graph, key)) }
+    let mut events=read_log(&log_path(graph,key));
+    if let Some(local)=crate::workspace::local_session(graph,key){
+        // Local delivery receipts cannot open or revive research mode.
+        if events.iter().rev().find(|e|MODE_EVENTS.contains(&e.e.as_str())).is_some_and(|e|e.e!="off"){
+            events.extend(read_log(&local).into_iter().filter(|e|matches!(e.e.as_str(),"joined"|"seen"|"nudge"|"ended")));
+            events.sort_by(|a,b|a.t.cmp(&b.t));
+        }
+    }
+    Session {key:key.clone(),events}
 }
 
 pub fn all_sessions(graph: &str) -> Vec<Session> {
@@ -502,15 +565,17 @@ pub fn log_write_any(
     ids: &[String],
     primary: Option<&str>,
     hash: Option<&str>,
+    maintenance: bool,
+    outcomes: &[String],
 ) -> Result<()> {
     if ids.is_empty() {
         return Ok(());
     }
     if let Some(a) = act {
-        return append(&a.graph, &a.session.key, New::Write { ids, primary, hash });
+        return append(&a.graph, &a.session.key, New::Write { ids, primary, hash, maintenance, outcomes });
     }
     if let Some(key) = caller.keys().into_iter().next() {
-        return append(graph, &key, New::Write { ids, primary, hash });
+        return append(graph, &key, New::Write { ids, primary, hash, maintenance, outcomes });
     }
     Ok(())
 }
@@ -554,8 +619,10 @@ pub fn active(caller: &Caller, reopen: bool) -> Result<Option<Active>> {
         return Ok(s.on().then_some(Active { graph: found.graph, session: s, newcomer: false }));
     }
     let native = caller.native.as_ref().unwrap();
-    let newcomer = !s.has_acted(native);
-    append(&found.graph, &found.key, New::Joined { native })?;
+    let newcomer = current.as_ref() != Some(native);
+    if append(&found.graph, &found.key, New::Joined { native }).is_err() {
+        return Ok(Some(Active { session: s, graph: found.graph, newcomer: true }));
+    }
     point(&Caller { native: Some(native.clone()), ..Caller::default() }, &found);
     Ok(Some(Active { session: load_session(&found.graph, &found.key), graph: found.graph, newcomer }))
 }

@@ -1,7 +1,7 @@
 //! Optional stdio MCP server (`rgraph mcp`) built directly into the static `rgraph` binary.
 //!
 //! Exposes three schema-pinned tools (`rgraph_brief`, `rgraph_find`, `rgraph_apply`) directly
-//! over the shared Rust engine — no subprocesses, no duplicate validation rules, and strict
+//! over the shared Rust engine with optional Git provenance, common validation rules and strict
 //! per-request graph & session attribution (never relying on startup CWD or global pointers).
 
 use crate::apply;
@@ -50,7 +50,8 @@ fn resolve_mcp_graph(args: &Map<String, Value>) -> Result<String> {
                 "MCP `graph`는 절대 경로여야 합니다 (서버 작업 디렉터리 의존 방지): `{p}`"
             )));
         }
-        let real = base::realpath(path);
+        crate::workspace::client(&base::realpath(path));
+        let real = crate::workspace::resolve(path);
         if !real.is_file() {
             return Err(Error::cli(format!("지정한 graph 파일이 없습니다: {}", real.display())));
         }
@@ -67,6 +68,7 @@ fn resolve_mcp_graph(args: &Map<String, Value>) -> Result<String> {
         if !root.is_dir() {
             return Err(Error::cli(format!("지정한 project_dir이 폴더가 아닙니다: {}", root.display())));
         }
+        crate::workspace::client(&root);
         let found = graph::find_under(&root);
         return match found.as_slice() {
             [one] => Ok(base::realpath(one).to_string_lossy().into_owned()),
@@ -138,6 +140,7 @@ fn tools_list() -> Value {
     };
     apply_props.insert("graph".into(), json!({"type": "string", "description": "대상 graph.jsonl 경로 (다중 worktree/그래프 환경 권장)"}));
     apply_props.insert("project_dir".into(), json!({"type": "string", "description": "단일 graph.jsonl이 있는 프로젝트 폴더 (모호하면 거부)"}));
+    apply_props.insert("maintenance".into(), json!({"type":"boolean","description":"현재 연구 방향을 유지하는 정리 작업"}));
     apply_props.insert("dry_run".into(), json!({"type": "boolean", "description": "true면 검증만 수행하고 디스크에 쓰지 않음"}));
     apply_props.insert("session_key".into(), json!({"type": "string", "description": "선택: 기록 귀속 대화 키 (예: t3:<thread>, claude:<sid>)"}));
 
@@ -198,11 +201,11 @@ fn call_brief(args: &Map<String, Value>) -> Result<String> {
     let g = load(&graph_path)?;
     let mode = opt_str_strict(args, "mode")?.unwrap_or_else(|| "brief".to_string());
     let full = opt_bool_strict(args, "full")?;
+    if mode != "check" {
+        if let Some(guard) = text::integrity_guard(&g) { return Err(Error::cli(guard)); }
+    }
     match mode.as_str() {
         "brief" => {
-            if let Some(guard) = text::integrity_guard(&g) {
-                return Err(Error::cli(guard));
-            }
             if let Some(q) = opt_str_strict(args, "question")? {
                 let qid = g
                     .get(&q)
@@ -297,10 +300,11 @@ fn call_find(args: &Map<String, Value>) -> Result<String> {
 fn call_apply(args: &Map<String, Value>) -> Result<String> {
     reject_unknown_keys(
         args,
-        &["graph", "project_dir", "dry_run", "session_key", "request_id", "expect_hash", "ops"],
+        &["graph", "project_dir", "dry_run", "maintenance", "session_key", "request_id", "expect_hash", "ops"],
         "rgraph_apply",
     )?;
     let graph_path = resolve_mcp_graph(args)?;
+    let maintenance = opt_bool_strict(args, "maintenance")?;
     let dry_run = opt_bool_strict(args, "dry_run")?;
     let session_key = match opt_str_strict(args, "session_key")? {
         Some(raw) => Some(Key::parse(&raw).ok_or_else(|| Error::cli(format!("session_key 형식이 잘못됨: `{raw}`")))?),
@@ -315,13 +319,15 @@ fn call_apply(args: &Map<String, Value>) -> Result<String> {
         }
     }
     let payload = Value::Object(apply_obj);
-    let res = apply::execute(&graph_path, &payload, dry_run, short_tag.as_deref())?;
+    let res = apply::execute(&graph_path, &payload, dry_run, short_tag.as_deref()).map_err(|e| if dry_run {e} else {crate::workspace::defer(&graph_path,&payload,session_key.as_ref(),maintenance,e)})?;
     if !res.dry_run && !res.duplicate && !res.touched_ids.is_empty() {
         if let Some(ref key) = session_key {
             let _ = sessions::append(
                 &graph_path,
                 key,
                 New::Write {
+                    maintenance,
+                    outcomes: &res.outcomes,
                     ids: &res.touched_ids,
                     primary: res.primary_id.as_deref(),
                     hash: res.after_hash.as_deref(),

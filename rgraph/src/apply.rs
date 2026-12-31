@@ -82,10 +82,10 @@ pub fn push_unique(vec: &mut Vec<String>, items: &[String], clean: bool) {
 
 pub fn ref_exists_literally(raw: &str, graph_path: &str) -> bool {
     let p = Path::new(raw);
-    if p.is_absolute() || p.exists() {
+    if p.is_absolute() || (crate::workspace::evidence(graph_path)==Path::new(graph_path) && p.exists()) {
         return p.exists();
     }
-    if let Some(gdir) = Path::new(graph_path).parent() {
+    if let Some(gdir) = crate::workspace::evidence(graph_path).parent() {
         if gdir.join(p).exists() {
             return true;
         }
@@ -213,7 +213,8 @@ pub fn normalize_show_path(raw: &str, graph_path: &str) -> Option<String> {
     if names_own_place(raw) {
         return None;
     }
-    let gdir = Path::new(graph_path).parent()?;
+    let evidence = crate::workspace::evidence(graph_path);
+    let gdir = evidence.parent()?;
     let root = gdir.parent()?;
     let gname = gdir.file_name()?.to_str()?;
     let as_given = lexical_parts(raw);
@@ -476,7 +477,8 @@ pub fn check_expect_immutable(rec: &Record, incoming_expect: Option<&str>) -> Re
 
 /// Validates and canonicalizes explicit `covers` entries into `<work>#<oN|N>@<hash8>` tokens so
 /// bare Work IDs never silently cover future outcomes and amended outcomes automatically re-flag.
-pub fn resolve_covers(g: &Graph, raw_items: &[String], ctx: &str) -> Result<Vec<String>> {
+pub fn resolve_covers(g: &Graph, question: &str, raw_items: &[String], ctx: &str) -> Result<Vec<String>> {
+    if raw_items == ["none"] { return Ok(Vec::new()); }
     let mut out = Vec::new();
     for raw in raw_items {
         let s = base::strip(raw);
@@ -500,6 +502,9 @@ pub fn resolve_covers(g: &Graph, raw_items: &[String], ctx: &str) -> Result<Vec<
         let wrec = &g.records[&wid];
         if wrec.kind != "Work" {
             return Err(Error::cli(format!("{ctx}: covers의 `{wid}`는 Work가 아닙니다 ({})", wrec.kind)));
+        }
+        if g.home(&wid) != Some(question) {
+            return Err(Error::cli(format!("{ctx}: `{wid}`는 `{question}`의 직접 작업이 아닙니다")));
         }
         let idx = wrec.find_outcome_index(want_o).ok_or_else(|| {
             Error::cli(format!("{ctx}: covers의 `{wid}#{want_o}`에 해당하는 outcome이 없습니다"))
@@ -531,22 +536,20 @@ pub fn merge_covers(existing: &mut Vec<String>, incoming: Vec<String>) {
     }
 }
 
-/// Non-coercive 1-line prompt after a Work finishes (`--done`), reminding to compare with parent position.
+/// Make implicit whole-question review visible to the caller.
+pub fn coverage_note(id: &str, refs: &[String]) -> String {
+    let sample = refs.iter().take(5).cloned().collect::<Vec<_>>().join(",");
+    format!("`{id}` 직접 결과 전체 {}건 검토 처리: {sample}{}", refs.len(), if refs.len()>5 {" …"} else {""})
+}
+
 pub fn parent_review_hint(g: &Graph, work_id: &str) -> Option<String> {
     let qid = g.home(work_id)?;
     let q = g.get(qid).filter(|r| r.kind == "Question" && r.status == "open")?;
+    let refs = g.review_refs(q);
+    let id = &q.id;
     Some(match q.position() {
-        Some(p) => format!(
-            "참고: 상위 질문 `{}` 현재 입장({})과 대조해 보세요 — 변화가 없으면 `rgraph position {} --hold`, 바뀌었으면 `rgraph position {} \"…\"`",
-            q.id,
-            p.effective_at(),
-            q.id,
-            q.id
-        ),
-        None => format!(
-            "참고: 상위 질문 `{}`에 아직 입장이 없습니다 — `rgraph position {} \"…\"`로 현재 결론을 남겨두세요.",
-            q.id, q.id
-        ),
+        Some(p) => format!("참고: 상위 질문 `{id}` 현재 입장({})과 대조해 보세요 — 변화가 없으면 `rgraph position {id} --hold --covers {refs}`, 바뀌었으면 같은 범위로 새 입장을 기록하세요.",p.effective_at()),
+        None => format!("참고: 상위 질문 `{id}`에 아직 입장이 없습니다 — `rgraph position {id} \"…\" --covers {refs}`"),
     })
 }
 
@@ -555,8 +558,8 @@ pub fn reopened_review_hint(g: &Graph, work_id: &str, idx: usize) -> Option<Stri
     let outcome = g.get(work_id)?.outcomes.get(idx)?;
     (q.position()?.cover(work_id, idx, outcome) == Cover::Amended).then(|| {
         format!(
-            "참고: `{0}` 입장에서 이미 확인한 결과가 수정되어 다시 검토 대상입니다 — 입장이 그대로면 `rgraph position {0} --hold`, 바뀌었으면 `rgraph position {0} \"…\"`",
-            q.id
+            "참고: `{0}` 입장에서 이미 확인한 결과가 수정되어 다시 검토 대상입니다 — 입장이 그대로면 `rgraph position {0} --hold --covers {1}@{2}`, 바뀌었으면 같은 범위로 새 입장 기록",
+            q.id, outcome.qualified_ref(work_id,idx), graph::outcome_hash(outcome)
         )
     })
 }
@@ -719,13 +722,18 @@ fn applied_log_path(graph_path: &str) -> std::path::PathBuf {
 }
 
 enum AppliedMatch {
-    SamePayload(String),
+    SamePayload(String, bool),
     DifferentPayload,
 }
 
 enum EntryState {
-    Committed { ph: String, summary: String },
+    Committed { ph: String, summary: String, after: String },
     Pending { ph: String, before: String, after: String, summary: String },
+}
+
+// The journal travels with its containing directory. Sibling filenames are distinct stores.
+fn same_store(left: &str, right: &str) -> bool {
+    left == right || (Path::new(left).is_absolute() && Path::new(left).file_name() == Path::new(right).file_name())
 }
 
 fn find_applied_request(
@@ -742,6 +750,8 @@ fn find_applied_request(
         Err(e) => return Err(Error::os(&e, &p)),
     };
     let mut latest: Option<EntryState> = None;
+    let mut before_hash = String::new();
+    let mut effects=Value::Null;
     for (idx, line) in base::split_jsonl_lines(&text).into_iter().enumerate() {
         let trimmed = base::strip(line);
         if trimmed.is_empty() {
@@ -775,12 +785,16 @@ fn find_applied_request(
                 idx + 1
             )));
         };
-        if entry_rid == request_id && entry_graph == graph_key {
+        if entry_rid == request_id && same_store(entry_graph, graph_key) {
             let state = o.get("state").and_then(Value::as_str);
             let aborted = o.get("aborted").and_then(Value::as_bool) == Some(true) || state == Some("aborted");
             if aborted {
+                effects=Value::Null;
+                before_hash.clear();
                 latest = None;
             } else if state == Some("pending") {
+                before_hash = o.get("before_hash").and_then(Value::as_str).unwrap_or("").to_owned();
+                effects=o.get("effects").cloned().unwrap_or(Value::Null);
                 latest = Some(EntryState::Pending {
                     ph: entry_ph.to_string(),
                     before: o.get("before_hash").and_then(Value::as_str).unwrap_or("").to_string(),
@@ -788,7 +802,10 @@ fn find_applied_request(
                     summary: o.get("summary").and_then(Value::as_str).unwrap_or("적용됨").to_string(),
                 });
             } else {
+                if let Some(b)=o.get("before_hash").and_then(Value::as_str){before_hash=b.to_owned();}
+                if let Some(v)=o.get("effects"){effects=v.clone();}
                 latest = Some(EntryState::Committed {
+                    after: o.get("hash").and_then(Value::as_str).unwrap_or("").to_owned(),
                     ph: entry_ph.to_string(),
                     summary: o.get("summary").and_then(Value::as_str).unwrap_or("적용됨").to_string(),
                 });
@@ -797,11 +814,27 @@ fn find_applied_request(
     }
     match latest {
         None => Ok(None),
-        Some(EntryState::Committed { ph, summary }) => {
+        Some(EntryState::Committed { ph, summary, after }) => {
             if ph != payload_hash {
                 Ok(Some(AppliedMatch::DifferentPayload))
             } else {
-                Ok(Some(AppliedMatch::SamePayload(summary)))
+                if !after.is_empty() && graph::file_fingerprint(graph_path).as_deref() != Some(&after) {
+                    if !before_hash.is_empty() && graph::file_fingerprint(graph_path).as_deref() == Some(&before_hash) {
+                        return Err(Error::graph("요청 이전 상태로 되돌아간 그래프입니다. 자동 재적용하지 않습니다"));
+                    }
+                    if let Some(records)=effects.as_object(){
+                        let ids:Vec<_>=records.keys().cloned().collect();
+                        let current=load(graph_path)?;
+                        if crate::workspace::record_hashes(&current,&ids)==effects{
+                            return Ok(Some(AppliedMatch::SamePayload(summary,false)))
+                        }
+                        if ids.iter().any(|id|current.get(id).is_none()){
+                            return Err(Error::graph("적용 기록이 현재 그래프에서 사라졌습니다. 재검증 필요"))
+                        }
+                    }
+                    return Ok(Some(AppliedMatch::SamePayload(format!("과거 적용 이력만 확인 · 현재 그래프 변경됨, 결과 재검증 필요 · {summary}"),true)));
+                }
+                Ok(Some(AppliedMatch::SamePayload(summary,false)))
             }
         }
         Some(EntryState::Pending { ph, before, after, summary }) => {
@@ -813,7 +846,7 @@ fn find_applied_request(
                 if ph != payload_hash {
                     Ok(Some(AppliedMatch::DifferentPayload))
                 } else {
-                    Ok(Some(AppliedMatch::SamePayload(summary)))
+                    Ok(Some(AppliedMatch::SamePayload(summary,false)))
                 }
             } else if !before.is_empty() && cur_hash == before {
                 // Graph never moved past `before_hash`: the earlier attempt failed before rename.
@@ -863,7 +896,7 @@ fn reconcile_pending_entries(graph_path: &str, graph_key: &str, cur_hash: &str) 
         let Ok(Value::Object(o)) = serde_json::from_str::<Value>(trimmed) else { continue };
         let Some(rid) = o.get("request_id").and_then(Value::as_str) else { continue };
         let Some(gk) = o.get("graph").and_then(Value::as_str) else { continue };
-        if gk != graph_key {
+        if !same_store(gk, graph_key) {
             continue;
         }
         let state = o.get("state").and_then(Value::as_str);
@@ -882,8 +915,10 @@ fn reconcile_pending_entries(graph_path: &str, graph_key: &str, cur_hash: &str) 
         if let Some((ph, before, after, summary)) = pend {
             if !after.is_empty() && after != before && cur_hash == after {
                 append_committed_entry(&p, graph_key, &rid, &ph, &summary, &after)?;
-            } else if !before.is_empty() && after != before && cur_hash == before {
+            } else if !before.is_empty() && cur_hash == before {
                 append_aborted_entry(&p, graph_key, &rid, &ph)?;
+            } else {
+                return Err(Error::graph(format!("미완료 요청 {rid}의 전후 상태가 모두 불일치 · 기록 보존 후 쓰기 중단")));
             }
         }
     }
@@ -927,6 +962,7 @@ fn append_pending_entry(
     summary: &str,
     before_hash: &str,
     after_hash: &str,
+    effects: &Value,
 ) -> Result<String> {
     let ts = base::now_iso();
     let pending_buf = format_wal_line(
@@ -937,6 +973,7 @@ fn append_pending_entry(
             "request_id": request_id,
             "payload_hash": payload_hash,
             "before_hash": before_hash,
+            "effects": effects,
             "hash": after_hash,
             "summary": summary,
             "state": "pending"
@@ -951,13 +988,15 @@ fn append_pending_entry(
             "payload_hash": payload_hash,
             "hash": after_hash,
             "summary": summary,
+            "before_hash": before_hash,
+            "effects": effects,
             "state": "committed"
         }),
     );
     // Reserve space for BOTH pending + committed lines up front so we never write a partial line
     // or leave an unsealable pending entry under RLIMIT_FSIZE.
     check_fsize_budget(path, old_len, pending_buf.len() + committed_buf.len())?;
-    if let Err(e) = fh.write_all(pending_buf.as_bytes()).and_then(|_| fh.flush()) {
+    if let Err(e) = fh.write_all(pending_buf.as_bytes()).and_then(|_| fh.sync_all()) {
         let _ = fh.set_len(old_len);
         return Err(Error::os(&e, path));
     }
@@ -968,7 +1007,7 @@ fn write_wal_buf(path: &Path, buf: &str) -> Result<()> {
     let mut fh = OpenOptions::new().create(true).append(true).open(path).map_err(|e| Error::os(&e, path))?;
     let old_len = fh.metadata().map(|m| m.len()).unwrap_or(0);
     check_fsize_budget(path, old_len, buf.len())?;
-    if let Err(e) = fh.write_all(buf.as_bytes()).and_then(|_| fh.flush()) {
+    if let Err(e) = fh.write_all(buf.as_bytes()).and_then(|_| fh.sync_all()) {
         let _ = fh.set_len(old_len);
         return Err(Error::os(&e, path));
     }
@@ -1220,16 +1259,22 @@ fn get_replaces(o: &Map<String, Value>, ctx: &str) -> Result<Vec<Replace>> {
 
 pub struct ApplyResult {
     pub duplicate: bool,
+    pub unverified: bool,
     pub dry_run: bool,
     pub lines: Vec<String>,
     pub warnings: Vec<String>,
     pub hints: Vec<String>,
     pub touched_ids: Vec<String>,
     pub primary_id: Option<String>,
+    pub outcomes: Vec<String>,
     pub after_hash: Option<String>,
 }
 
 pub fn execute(graph_path: &str, payload: &Value, dry_run: bool, in_conv: Option<&str>) -> Result<ApplyResult> {
+    execute_with_origin(graph_path,payload,dry_run,in_conv,None)
+}
+
+pub fn execute_with_origin(graph_path:&str,payload:&Value,dry_run:bool,in_conv:Option<&str>,origin:Option<Map<String,Value>>)->Result<ApplyResult>{
     let Some(root) = payload.as_object() else {
         return Err(Error::cli("apply 입력은 최상위 JSON 객체여야 합니다 (`rgraph apply --schema` 참고)"));
     };
@@ -1247,19 +1292,22 @@ pub fn execute(graph_path: &str, payload: &Value, dry_run: bool, in_conv: Option
     let graph_key = base::realpath(Path::new(graph_path)).to_string_lossy().into_owned();
     let payload_hash = base::sha1_hex(base::dumps(&Value::Array(ops.clone()), true).as_bytes())[..16].to_string();
 
+    let origin=origin.unwrap_or_else(||if !dry_run && ops.iter().any(|v|v["op"]=="outcome"){crate::workspace::origin(graph_path)}else{Map::new()});
     // Pure read-only dry-run never touches disk (no `.graph/` creation or lock file).
     let _lock = if dry_run { None } else { Some(graph::lock_for(graph_path)?) };
     if let Some(ref rid) = request_id {
         match find_applied_request(graph_path, &graph_key, rid, &payload_hash, dry_run)? {
-            Some(AppliedMatch::SamePayload(prev)) => {
+            Some(AppliedMatch::SamePayload(prev,unverified)) => {
                 return Ok(ApplyResult {
                     duplicate: true,
+                    unverified,
                     dry_run,
                     lines: vec![format!("이미 적용된 요청 `{rid}` — 중복 실행 생략 ({prev})")],
                     warnings: Vec::new(),
                     hints: Vec::new(),
                     touched_ids: Vec::new(),
                     primary_id: None,
+                    outcomes: Vec::new(),
                     after_hash: graph::file_fingerprint(graph_path),
                 });
             }
@@ -1438,6 +1486,7 @@ pub fn execute(graph_path: &str, payload: &Value, dry_run: bool, in_conv: Option
                 let rec = g.records.get_mut(&id).unwrap();
                 let oid = rec.next_outcome_id();
                 let new_o = Outcome {
+                    extra: crate::workspace::stamp(origin.clone()),
                     id: Some(oid.clone()),
                     at: at.clone(),
                     ts: Some(now_ts),
@@ -1778,8 +1827,11 @@ pub fn execute(graph_path: &str, payload: &Value, dry_run: bool, in_conv: Option
                 let covers = if raw_covers.is_empty() {
                     g.direct_outcome_refs(&id)
                 } else {
-                    resolve_covers(&g, &raw_covers, &ctx)?
+                    resolve_covers(&g, &id, &raw_covers, &ctx)?
                 };
+                if raw_covers.is_empty() && !covers.is_empty() {
+                    lines.push(coverage_note(&id, &covers));
+                }
                 if hold {
                     let rec = g.records.get_mut(&id).unwrap();
                     let Some(last) = rec.positions.last_mut() else {
@@ -1790,13 +1842,13 @@ pub fn execute(graph_path: &str, payload: &Value, dry_run: bool, in_conv: Option
                     last.reviewed_at = Some(at.clone());
                     last.reviewed_ts = Some(now_ts);
                     merge_covers(&mut last.covers, covers);
+                    g.finish_hold(&id);
                     lines.push(format!("position 유지 확인함: `{id}` (확인 {at}, 기존 입장 유지)"));
                 } else {
                     let body = body_opt
                         .ok_or_else(|| Error::cli(format!("{ctx}.text: position 문장이 필요합니다 (기존 입장 유지는 `\"hold\": true`)")))?;
-                    let rec = g.records.get_mut(&id).unwrap();
-                    rec.positions.push(Dated::new(at.clone(), Some(now_ts), body, covers));
-                    let count = rec.positions.len();
+                    g.add_position(&id, Dated::new(at.clone(), Some(now_ts), body, covers), !raw_covers.is_empty());
+                    let count = g.records[&id].positions.len();
                     lines.push(format!("position 추가함: `{id}` ({at}, 총 {count}건)"));
                 }
                 positioned_questions.insert(id.clone());
@@ -1952,6 +2004,7 @@ pub fn execute(graph_path: &str, payload: &Value, dry_run: bool, in_conv: Option
                 &summary,
                 &before_hash,
                 &planned_hash,
+                &crate::workspace::record_hashes(&g,&touched_ids),
             ) {
                 Ok(buf) => buf,
                 Err(e) => {
@@ -1993,12 +2046,17 @@ pub fn execute(graph_path: &str, payload: &Value, dry_run: bool, in_conv: Option
 
     Ok(ApplyResult {
         duplicate: false,
+        unverified:false,
         dry_run,
         lines,
         warnings: warnings_out,
         hints,
         touched_ids,
         primary_id,
+        outcomes: new_outcomes.iter().chain(&amended_outcomes).map(|(id,i)| {
+            let o = &g.records[id].outcomes[*i];
+            format!("{}@{}", o.qualified_ref(id,*i), graph::outcome_hash(o))
+        }).collect(),
         after_hash,
     })
 }

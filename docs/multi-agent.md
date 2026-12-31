@@ -37,12 +37,12 @@ flowchart LR
     NativeKey --> Short
 ```
 
-- **Unified thread key:** Inside multi-agent hosts that set `T3CODE_THREAD_ID`, the conversation key is `t3:<thread_id>`. Outside them, it is `<agent>:<native_id>` (with backward-compatible decoding for legacy bare Claude session IDs).
+- **Unified thread key:** Inside multi-agent hosts that set `T3CODE_THREAD_ID`, the conversation key is `t3:<thread_id>`. Long or percent-encoded delegated thread IDs use a bounded digest key to fit filesystem limits. Outside those hosts, it is `<agent>:<native_id>` (with backward-compatible decoding for legacy bare Claude session IDs).
 - **Reversible filename encoding:** Because thread IDs may contain `:`, `.`, or `_`, `Key::file_name()` maps ASCII alphanumerics and `-` directly and escapes every other byte as `_XX` (uppercase hex), guaranteeing a collision-free one-to-one mapping between keys and `.graph/sessions/*.jsonl` filenames.
 - **Seamless agent handover (`joined` + `newcomer`):** When a conversation switches agents mid-thread (for example Claude Code → Antigravity), the new agent has an empty context window even though the shared `t3:<thread_id>` log is already `"on"`.
-  - On the newcomer's first hook or mutating/reading CLI call, `sessions::active()` sees `s.current() != Some(caller.native)`, appends a `joined` event, updates pointers/aliases, and sets `newcomer = !s.has_acted(native)`.
+  - On the newcomer's first hook or mutating/reading CLI call, `sessions::active()` sees `s.current() != Some(caller.native)`, appends a `joined` event, updates pointers/aliases, and restores context even for a returning agent.
   - If `newcomer` is true, the hook (or `acting()` in CLI commands) injects the full writing rules and active focus context once so the new agent picks up seamlessly without the user re-running `research-start`.
-  - **Pure read-only peek for `where --json`:** `rgraph where --json` and `rgraph rules` intentionally call `sessions::peek()` instead of `sessions::active()`. They never append `joined` and never print rules text into stdout — preserving valid JSON output and ensuring the newcomer still receives full rules on its next hook turn.
+  - **Pure read-only peek for `where --json`:** `rgraph where --json` and `rgraph rules` intentionally call `sessions::peek()` instead of `sessions::active()`. Neither consumes the handoff. The JSON command emits only the snapshot. The rules command prints the writing instructions.
 
 ## 3. Handling Antigravity's Differences
 
@@ -59,11 +59,11 @@ Multi-agent hosts frequently run agent shell commands inside a filesystem sandbo
 
 ### Project-local fallback discovery (`sessions::find`)
 
-1. First, check fast pointers in `~/.research-graph/threads/` and `~/.research-graph/sessions/`.
-2. If `$HOME` is read-only, pointer writes fail silently (`let _ = ...`) and `sessions::find` collects all candidate graphs via `beside_graphs_all(caller)`:
+1. Resolve the current project first. Only accept pointers within that scope or an explicit binding for this working directory and conversation. A Git subdirectory can discover the root graph without crossing a repository boundary.
+2. Project-local discovery works with an empty cache or read-only home. The session lookup proceeds as follows.
    - Scans `caller.roots` (`cwd` and Antigravity's `workspacePaths`) for `graph.jsonl` files declaring `research-graph/v3`, bounded to `MAX_DEPTH = 3`, `MAX_DIRS = 300`, `MAX_ENTRIES = 1,000`, skipping heavy build/data directories (`node_modules`, `__pycache__`, `venv`, `.venv`, `site-packages`, `target`, `dist`, `build`, `data`, `runs`).
    - Looks up `.graph/sessions/<key>.jsonl` and `.graph/natives/<encoded-native>.key` aliases, ignores `off` and mode-off write-only logs, ranks active `on` above `ended` by latest `on`/`joined` timestamp, and refuses ambiguous ties across distinct graphs.
-3. Explicit `rgraph off --graph <path>` verifies both that `<path>` exists on disk and that the session log's latest `on.graph` resolves to that exact canonical graph, preventing sibling files in the same directory from accidentally toggling off an unrelated active graph.
+3. Explicit `rgraph off --graph <path>` checks the target and conversation binding. A shared store accepts the session copied from the original checkout even after that checkout disappears.
 4. For hosts or delegated subagents that prefer typed tool schemas over shell CLI commands, the same static binary also exposes an opt-in stdio MCP server (`rgraph mcp`) requiring explicit absolute `graph` or unambiguous `project_dir` paths on every request so multi-worktree/multi-session hosts never misattribute reads or writes.
 
 ### Symlink vs. atomic copy in `rgraph setup --apply`

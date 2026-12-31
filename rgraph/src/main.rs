@@ -15,6 +15,7 @@ mod splice;
 mod survey;
 mod text;
 mod where_cmd;
+mod workspace;
 
 use apply::{append_detail_line, clean_id, parse_replace, parse_show, push_refs, push_shows, push_unique, push_unique_bears};
 use base::{Error, Result};
@@ -98,7 +99,8 @@ const SET_OPTS: &[&str] = &["--title", "--text", "--under", "--status", "--at", 
                             "--on", "--replaces", "--uses", "--ref", "--was", "--body", "--detail", "--append-detail",
                             "--supported-by", "--weakened-by", "--rm-ref", "--rm-uses"];
 
-const SPECS: [Spec; 22] = [
+const SPECS: [Spec; 23] = [
+    spec("workspace", &[("action", Nargs::One)], &[], &[], "usage: rgraph workspace status|share|import|export|flush\n", "  action\n", ""),
     spec("init", &[("root_id", Nargs::One)], &[], &["--title", "--text", "--project", "--at"],
          "usage: rgraph init [-h] [--graph GRAPH] [--project NAME] [--title TITLE] --text TEXT root_id\n",
          "  root_id\n", "  --title TITLE  짧은 제목 (30자 이하 권장, 40자 초과 시 경고)\n  --text TEXT    루트 질문 문장\n  --project NAME 프로젝트 이름\n  --at DATE      YYYY-MM-DD (생략 시 로컬 오늘 날짜)\n"),
@@ -134,15 +136,15 @@ const SPECS: [Spec; 22] = [
          &["--at", "--covers", "--amend", "--expect-hash"],
          "usage: rgraph position [-h] [--graph GRAPH] [--hold] [--at DATE] [--covers REFS] [--amend N|latest [--expect-hash H] [--no-keep-detail]] question [text]\n",
          "  question       Question id\n  text           현재 입장 문장 (--hold 사용 시 생략, --amend 시 새 문장)\n",
-         "  --hold         새 결과 검토 후 기존 입장이 그대로 유효함을 기록 (이력 중복 방지)\n  --at DATE      YYYY-MM-DD (생략 시 로컬 오늘 날짜)\n  --covers REFS  검토 완료한 결과 ref (예: `w1#o2`, 생략 시 최신 직접 결과 자동 기록)\n  --amend N|latest 기존 position #N의 문장만 제자리 수정 (at·covers 유지, 검토로 치지 않음; 예: `rgraph position <q> --amend 3 \"새 문장\"`, #번호·[hash]는 `rgraph show <q> --full`)\n  --expect-hash  --amend 대상의 [hash] 확인값 (position이 여러 건이면 latest에 필요)\n  --no-keep-detail --amend 문장 교체 시 원문을 Question detail에 보존하지 않음\n"),
+         "  --hold         새 결과 검토 후 기존 입장이 그대로 유효함을 기록 (이력 중복 방지)\n  --at DATE      YYYY-MM-DD (생략 시 로컬 오늘 날짜)\n  --covers REFS  검토 완료한 결과 ref (예: `w1#o2`, none은 추가 확인 없음, 생략 시 직접 결과 전체 검토)\n  --amend N|latest 기존 position #N의 문장만 제자리 수정 (at·covers 유지, 검토로 치지 않음; 예: `rgraph position <q> --amend 3 \"새 문장\"`, #번호·[hash]는 `rgraph show <q> --full`)\n  --expect-hash  --amend 대상의 [hash] 확인값 (position이 여러 건이면 latest에 필요)\n  --no-keep-detail --amend 문장 교체 시 원문을 Question detail에 보존하지 않음\n"),
     spec("set", &[("id", Nargs::One)], &[], SET_OPTS,
          "usage: rgraph set [-h] [--graph GRAPH] id [--status S] [--title TITLE] [--text TEXT] [--append-detail TEXT] [--ref P] [--rm-ref P] [--uses ID] [--rm-uses ID] ...\n",
          "  id             대상 기록 id\n",
          "  --supported-by W Claim 전용: 지지 근거 Work id (`w` 또는 `w#oN`, 반복 가능)\n  --weakened-by W  Claim 전용: 약화 근거 Work id (`w` 또는 `w#oN`, 반복 가능)\n  --rm-ref P     ref에서 정확히 일치하는 항목 삭제 (반복 가능, 쉼표로 나누지 않음, --ref 추가보다 먼저 적용)\n  --rm-uses ID   잘못 이은 앞 기록 연결 해제 (반복 가능)\n  --title/--text/--under/--need/--expect/--by/--why/--on/--replaces/--uses/--ref/--was/--body/--detail/--append-detail\n  문자열 필드(--title·--text·--status·--under·--need·--expect·--by·--why·--body·--detail·--at)는 덮어쓰고, 목록 필드(--on·--uses·--was·--replaces·--ref·--append-detail)는 기존 값 뒤에 추가합니다 (삭제는 --rm-ref·--rm-uses)\n  `set`은 상태를 자동으로 바꾸지 않음: --supported-by/--weakened-by로 근거를 이어도 Claim 상태는 --status로 직접 정합니다\n"),
-    spec("apply", &[("file", Nargs::Optional)], &["--schema", "--dry-run"], &[],
-         "usage: rgraph apply [-h] [--graph GRAPH] [--schema] [--dry-run] [file]\n",
+    spec("apply", &[("file", Nargs::Optional)], &["--schema", "--dry-run", "--maintenance"], &[],
+         "usage: rgraph apply [-h] [--graph GRAPH] [--schema] [--dry-run] [--maintenance] [file]\n",
          "  file           JSON 파일 경로 (생략 또는 `-`이면 stdin에서 읽음)\n",
-         "  --schema       지원하는 JSON 스키마와 최소 예시 출력\n  --dry-run      검증만 수행하고 그래프를 수정하지 않음\n"),
+         "  --schema       지원하는 JSON 스키마와 최소 예시 출력\n  --maintenance  현재 연구 방향을 유지하며 정리\n  --dry-run      검증만 수행하고 그래프를 수정하지 않음\n"),
     spec("check", &[], &["--all"], &["--ids"], "usage: rgraph check [-h] [--graph GRAPH] [--ids IDS] [--all]\n",
          "", "  --ids IDS      쉼표로 구분한 id만\n  --all          묶인 권고와 조상 낡음 경고를 모두 펼쳐서 출력\n"),
     spec("splice", &[("fragments", Nargs::Some)], &[], &["--expect-hash"],
@@ -409,7 +411,9 @@ fn path_string(p: &Path) -> String {
 
 fn resolve_graph(explicit: Option<&str>, caller: &Caller) -> Result<String> {
     if let Some(p) = explicit {
-        return Ok(path_string(&base::realpath(Path::new(p))));
+        let path=base::realpath(Path::new(p));
+        if !path.ends_with("research-memory-v1/research/graph.jsonl"){workspace::client(&path);}
+        return Ok(path_string(&workspace::resolve(&path)));
     }
     if let Some(known) = sessions::find(caller).map(|f| f.graph).filter(|g| Path::new(g).exists()) {
         return Ok(known);
@@ -429,15 +433,17 @@ fn resolve_graph(explicit: Option<&str>, caller: &Caller) -> Result<String> {
 fn acting(graph: &str, caller: &Caller) -> Result<Option<sessions::Active>> {
     let a = sessions::active(caller, false)?.filter(|a| a.graph == graph);
     if let Some(a) = a.as_ref().filter(|a| a.newcomer) {
-        let focus_q = load(graph)
-            .ok()
-            .and_then(|g| where_cmd::session_focus(&g, &a.session).active.into_iter().next());
+        let g = load(graph)?;
+        let focus_q = where_cmd::session_focus(&g, &a.session).active.into_iter().next();
         say(&text::rules(
             &rgraph_command(),
             graph,
             focus_q.as_deref().or_else(|| a.session.question()),
             &a.session.key.short(),
         ));
+        if let Some(id) = focus_q {
+            if text::integrity_guard(&g).is_none() { say(&text::recovery(&g, &id, 1500)); }
+        }
         say("");
     }
     Ok(a)
@@ -459,8 +465,17 @@ fn log_write_nonfatal(
     ids: &[String],
     primary: Option<&str>,
     hash: Option<&str>,
+    maintenance: bool,
+    outcomes: &[String],
 ) {
-    if let Err(e) = sessions::log_write_any(graph, caller, a, ids, primary, hash) {
+    if let Some(active) = a.filter(|a| !maintenance && a.session.hook_unconfirmed()) {
+        let count = active.session.events.iter().rev().take_while(|e| e.e!="joined" && e.e!="on")
+            .filter(|e| e.e=="write" && !e.maintenance).count();
+        if count.is_power_of_two() {
+            eprintln!("rgraph: 프롬프트 훅 미확인 — rgraph rules 및 rgraph where --json --compact로 맥락을 복원하세요.");
+        }
+    }
+    if let Err(e) = sessions::log_write_any(graph, caller, a, ids, primary, hash, maintenance, outcomes) {
         eprintln!("rgraph: 경고: 그래프는 저장했지만 세션 로그 기록 실패: {e}");
     }
 }
@@ -599,7 +614,7 @@ fn cmd_init(a: &Args) -> Result<i32> {
         .ok_or_else(|| Error::cli("rgraph init: --text \"<루트 질문 문장>\"이 필요합니다"))?;
     let target = match a.graph.as_deref() {
         Some(p) => base::realpath(Path::new(p)),
-        None => base::cwd().join("research").join("graph.jsonl"),
+        None => workspace::resolve(&base::cwd().join("research/graph.jsonl")),
     };
     if target.exists() {
         return Err(Error::cli(format!("이미 파일이 있습니다: {}", target.display())));
@@ -763,6 +778,7 @@ fn cmd_on(a: &Args) -> Result<i32> {
     let g = load(&graph)?;
     let want = base::strip(&a.many("question").join(" ")).trim_matches('`').to_string();
     let no_rules = a.flag("--no-rules");
+    if let Some(guard) = text::integrity_guard(&g) { return Err(Error::cli(guard)); }
     let prior_focus = where_cmd::session_focus(&g, &sessions::load_session(&graph, &key)).active;
     let resolved = resolve_start_target(&g, &want);
 
@@ -779,6 +795,7 @@ fn cmd_on(a: &Args) -> Result<i32> {
         _ => None,
     };
     sessions::append(&graph, &key, New::On { question, graph: &graph, native: caller.native.as_ref() })?;
+    if a.graph.is_some(){sessions::bind_explicit(&graph,&key);}
     sessions::point(&caller, &sessions::Found { graph: graph.clone(), key: key.clone() });
 
     let focus_for_others: Vec<String> = question.map(|q| vec![q.to_string()]).unwrap_or_default();
@@ -812,7 +829,12 @@ fn cmd_on(a: &Args) -> Result<i32> {
         let sep = if parts.is_empty() { 0 } else { 2 };
         let ob_need = other_block.as_deref().map_or(0, |b| text::size(b) + 2);
         let keep_ob = ob_need > 0 && avail >= sep + ob_need + 1200;
-        let for_scope = avail.saturating_sub(sep).saturating_sub(if keep_ob { ob_need } else { 0 });
+        let mut for_scope = avail.saturating_sub(sep).saturating_sub(if keep_ob { ob_need } else { 0 });
+        let summary = text::recovery(&g,qid,for_scope.saturating_sub(2500));
+        if !summary.is_empty() {
+            for_scope = for_scope.saturating_sub(summary.len()+2);
+            parts.push(summary);
+        }
         let (text, ids) = text::scope(&g, qid, Some(for_scope.min(text::SCOPE_BUDGET)))?;
         parts.push(text);
         if keep_ob {
@@ -968,7 +990,7 @@ fn cmd_find(a: &Args) -> Result<i32> {
 fn cmd_off(a: &Args) -> Result<i32> {
     let caller = Caller::from_env();
     let target = if let Some(explicit) = a.graph.as_deref() {
-        let real_path = base::realpath(Path::new(explicit));
+        let real_path = workspace::resolve(Path::new(explicit));
         if !real_path.is_file() {
             None
         } else {
@@ -988,7 +1010,7 @@ fn cmd_off(a: &Args) -> Result<i32> {
                 let s = sessions::load_session(&real, &k);
                 let same_graph = s
                     .graph()
-                    .is_some_and(|g| base::realpath(Path::new(g)) == real_path);
+                    .is_some_and(|g| workspace::resolve(Path::new(g)) == real_path || real_path.ends_with("research-memory-v1/research/graph.jsonl"));
                 (same_graph && s.latest_mode_t().is_some() && s.state() != "off")
                     .then(|| sessions::Found { graph: real.clone(), key: k })
             })
@@ -1025,6 +1047,7 @@ fn cmd_outline(a: &Args) -> Result<i32> {
     let caller = Caller::from_env();
     let graph = resolve_graph(a.graph.as_deref(), &caller)?;
     let g = load(&graph)?;
+    if let Some(guard) = text::integrity_guard(&g) { return Err(Error::cli(guard)); }
     acting(&graph, &caller)?;
     say(&text::outline(&g, text::OUTLINE_BUDGET, text::MapView::Stances));
     Ok(0)
@@ -1034,6 +1057,7 @@ fn cmd_scope(a: &Args) -> Result<i32> {
     let caller = Caller::from_env();
     let graph = resolve_graph(a.graph.as_deref(), &caller)?;
     let g = load(&graph)?;
+    if let Some(guard) = text::integrity_guard(&g) { return Err(Error::cli(guard)); }
     let want = clean_id(a.one("question").unwrap_or(""));
     let r = g.get(&want).ok_or_else(|| Error::cli(format!("`{want}`가 그래프에 없습니다 (rgraph outline으로 질문 id를 보세요).")))?;
     let budget = if a.flag("--full") { None } else { Some(text::SCOPE_BUDGET) };
@@ -1048,7 +1072,9 @@ fn cmd_show(a: &Args) -> Result<i32> {
     let caller = Caller::from_env();
     let graph = resolve_graph(a.graph.as_deref(), &caller)?;
     let ids: Vec<String> = a.many("ids").iter().map(|i| clean_id(i)).collect();
-    let (text, shown) = text::show(&load(&graph)?, &ids, a.flag("--full"));
+    let g = load(&graph)?;
+    if let Some(guard) = text::integrity_guard(&g) { eprintln!("{guard}"); }
+    let (text, shown) = text::show(&g, &ids, a.flag("--full"));
     let acting = acting(&graph, &caller)?;
     say(&text);
     log_read(acting.as_ref(), &shown)?;
@@ -1059,6 +1085,7 @@ fn cmd_where(a: &Args) -> Result<i32> {
     let caller = Caller::from_env();
     let graph = resolve_graph(a.graph.as_deref(), &caller)?;
     let g = load(&graph)?;
+    if let Some(guard) = text::integrity_guard(&g) { return Err(Error::cli(guard)); }
     if a.flag("--json") {
         // Read-only peek: never prints takeover rules into JSON stdout and never consumes `joined`.
         let peeked = sessions::peek(&caller).filter(|p| p.graph == graph);
@@ -1118,7 +1145,7 @@ fn cmd_add(a: &Args) -> Result<i32> {
             logged_ids.push(wid.clone());
         }
     }
-    log_write_nonfatal(&graph_path, &caller, act.as_ref(), &logged_ids, Some(&id), after_hash.as_deref());
+    log_write_nonfatal(&graph_path, &caller, act.as_ref(), &logged_ids, Some(&id), after_hash.as_deref(), false, &[]);
     say(&format!("추가함: {} `{id}` [{}]", spec.name, g.records[&id].status));
     for (wid, out_num, oid, dir) in &linked {
         let otag = oid.as_deref().map_or_else(|| format!("#{out_num}"), |x| format!("#{out_num}({x})"));
@@ -1189,6 +1216,7 @@ fn cmd_outcome(a: &Args) -> Result<i32> {
     }
     // Before any dedup, so two spellings of one file land once.
     let show_notes = apply::normalize_shows(&mut incoming_shows, &graph_path);
+    let origin=workspace::origin(&graph_path);
 
     let act = acting(&graph_path, &caller)?;
     let _lock = graph::lock_for(&graph_path)?;
@@ -1276,7 +1304,9 @@ fn cmd_outcome(a: &Args) -> Result<i32> {
         let bear_claims: Vec<String> = g.records[&id].outcomes[idx].bears.iter().map(|b| &b.claim).chain(&unlink).cloned().collect();
         warns.extend(check::write_warnings(&g, &bear_claims, false, false));
         let after_hash = graph::file_fingerprint(&graph_path);
-        log_write_nonfatal(&graph_path, &caller, act.as_ref(), &[id.clone()], None, after_hash.as_deref());
+        let logged = &g.records[&id].outcomes[idx];
+        let authored = text_changed.then(|| format!("{}@{new_hash}", logged.qualified_ref(&id, idx)));
+        log_write_nonfatal(&graph_path, &caller, act.as_ref(), &[id.clone()], None, after_hash.as_deref(), false, authored.as_slice());
         say(&format!("outcome #{} 수정함: `{id}` [{status}] ({old_at}, [{new_hash}])", idx + 1));
         if text_changed {
             say(&format!("  이전: {}", text::cut(&old_text, 120)));
@@ -1313,6 +1343,7 @@ fn cmd_outcome(a: &Args) -> Result<i32> {
     let mut shows = Vec::new();
     push_shows(&mut shows, incoming_shows);
     rec.outcomes.push(Outcome {
+        extra: workspace::stamp(origin),
         id: Some(oid.clone()),
         at: at.clone(),
         ts: Some(base::now_iso()),
@@ -1336,7 +1367,8 @@ fn cmd_outcome(a: &Args) -> Result<i32> {
     let bear_claims: Vec<String> = g.records[&id].outcomes.last().unwrap().bears.iter().map(|b| b.claim.clone()).collect();
     warns.extend(check::write_warnings(&g, &bear_claims, false, false));
     let after_hash = graph::file_fingerprint(&graph_path);
-    log_write_nonfatal(&graph_path, &caller, act.as_ref(), &[id.clone()], None, after_hash.as_deref());
+    let logged = &g.records[&id].outcomes[count - 1];
+    log_write_nonfatal(&graph_path, &caller, act.as_ref(), &[id.clone()], None, after_hash.as_deref(), false, &[format!("{}@{}", logged.qualified_ref(&id, count - 1), graph::outcome_hash(logged))]);
     say(&format!("outcome 추가함: `{id}` [{status}] ({at}, 총 {count}건, `{oid}`)"));
     for n in &show_notes {
         say(n);
@@ -1425,7 +1457,7 @@ fn cmd_position(a: &Args) -> Result<i32> {
     g.compact_position_covers(&id);
     let warns = validate_and_save(&mut g, &graph_path, &id, false, false)?;
     let after_hash = graph::file_fingerprint(&graph_path);
-    log_write_nonfatal(&graph_path, &caller, act.as_ref(), &[id.clone()], None, after_hash.as_deref());
+    log_write_nonfatal(&graph_path, &caller, act.as_ref(), &[id.clone()], None, after_hash.as_deref(), false, &[]);
     say(&format!("position #{} 수정함: `{id}` ({}, [{}])", am.num, am.at, am.new_hash));
     say(&format!("  이전: {}", text::cut(&am.old_text, 120)));
     say(&format!("  변경: {}", text::cut(&am.new_text, 120)));
@@ -1465,9 +1497,10 @@ fn cmd_position_record(a: &Args, caller: &Caller, want: &str, hold: bool, body_o
     let covers = if raw_covers.is_empty() {
         g.direct_outcome_refs(&id)
     } else {
-        apply::resolve_covers(&g, &raw_covers, "--covers")?
+        apply::resolve_covers(&g, &id, &raw_covers, "--covers")?
     };
 
+    let note = (raw_covers.is_empty() && !covers.is_empty()).then(|| apply::coverage_note(&id,&covers));
     if hold {
         let rec = g.records.get_mut(&id).unwrap();
         let Some(last) = rec.positions.last_mut() else {
@@ -1478,11 +1511,13 @@ fn cmd_position_record(a: &Args, caller: &Caller, want: &str, hold: bool, body_o
         last.reviewed_at = Some(at.clone());
         last.reviewed_ts = Some(base::now_iso());
         apply::merge_covers(&mut last.covers, covers);
+        g.finish_hold(&id);
         g.compact_position_covers(&id);
         let warns = validate_and_save(&mut g, &graph_path, &id, false, false)?;
         let after_hash = graph::file_fingerprint(&graph_path);
-        log_write_nonfatal(&graph_path, caller, act.as_ref(), &[id.clone()], None, after_hash.as_deref());
+        log_write_nonfatal(&graph_path, caller, act.as_ref(), &[id.clone()], None, after_hash.as_deref(), false, &[]);
         say(&format!("position 유지 확인함: `{id}` (확인 {at}, 기존 입장 유지)"));
+        if let Some(msg) = note { say(&msg); }
         for w in warns {
             say(&format!("권고: {w}"));
         }
@@ -1491,14 +1526,14 @@ fn cmd_position_record(a: &Args, caller: &Caller, want: &str, hold: bool, body_o
 
     let body = body_opt.unwrap();
     let body_len = base::len(&body);
-    let rec = g.records.get_mut(&id).unwrap();
-    rec.positions.push(Dated::new(at.clone(), Some(base::now_iso()), body, covers));
-    let count = rec.positions.len();
+    g.add_position(&id, Dated::new(at.clone(), Some(base::now_iso()), body, covers), !raw_covers.is_empty());
+    let count = g.records[&id].positions.len();
     g.compact_position_covers(&id);
     let warns = validate_and_save(&mut g, &graph_path, &id, false, false)?;
     let after_hash = graph::file_fingerprint(&graph_path);
-    log_write_nonfatal(&graph_path, caller, act.as_ref(), &[id.clone()], None, after_hash.as_deref());
+    log_write_nonfatal(&graph_path, caller, act.as_ref(), &[id.clone()], None, after_hash.as_deref(), false, &[]);
     say(&format!("position 추가함: `{id}` ({at}, 총 {count}건)"));
+    if let Some(msg) = note { say(&msg); }
     if body_len > check::TEXT_MAX_CHARS {
         say(&format!(
             "권고: `{id}` position이 {body_len}자입니다 ({}자 이하 권장, 핵심 결론을 첫 문장에 두세요 — 중복 추가하지 말고 `rgraph position {id} --amend {count} \"…\"`로 다듬으세요)",
@@ -1551,7 +1586,7 @@ fn cmd_set(a: &Args) -> Result<i32> {
             logged_ids.push(wid.clone());
         }
     }
-    log_write_nonfatal(&graph_path, &caller, act.as_ref(), &logged_ids, Some(&id), after_hash.as_deref());
+    log_write_nonfatal(&graph_path, &caller, act.as_ref(), &logged_ids, Some(&id), after_hash.as_deref(), false, &[]);
     say(&format!("수정함: {kind} `{id}` [{status}]"));
     let mut said_removed: Vec<&str> = Vec::new();
     for r in &removed_refs {
@@ -1613,7 +1648,7 @@ fn cmd_apply(a: &Args) -> Result<i32> {
         let short = act.as_ref().map(|x| x.session.key.short());
         (act, short)
     };
-    let res = apply::execute(&graph_path, &payload, dry_run, in_conv.as_deref())?;
+    let res = apply::execute(&graph_path, &payload, dry_run, in_conv.as_deref()).map_err(|e| if dry_run {e} else {workspace::defer(&graph_path,&payload,act.as_ref().map(|x|&x.session.key),a.flag("--maintenance"),e)})?;
     if !res.dry_run && !res.duplicate && !res.touched_ids.is_empty() {
         log_write_nonfatal(
             &graph_path,
@@ -1622,6 +1657,8 @@ fn cmd_apply(a: &Args) -> Result<i32> {
             &res.touched_ids,
             res.primary_id.as_deref(),
             res.after_hash.as_deref(),
+            a.flag("--maintenance"),
+            &res.outcomes,
         );
     }
     for l in &res.lines {
@@ -1694,6 +1731,7 @@ fn cmd_hook(event: &str, agent: Option<Agent>) -> i32 {
 
 fn cmd_splice(a: &Args) -> Result<i32> {
     let draft = a.graph.as_deref().ok_or_else(|| Error::cli("rgraph splice --graph <초안> <조각>…: 초안 경로가 필요합니다"))?;
+    if workspace::resolve(Path::new(draft))!=base::realpath(Path::new(draft)){return Err(Error::cli("공유 스냅샷은 초안이 아닙니다"))}
     let res = splice::splice(draft, a.many("fragments"), a.option("--expect-hash"))?;
     for line in res.lines {
         say(&line);
@@ -1701,13 +1739,15 @@ fn cmd_splice(a: &Args) -> Result<i32> {
     let real_graph = path_string(&base::realpath(Path::new(draft)));
     let caller = Caller::from_env();
     let act = sessions::active(&caller, false).ok().flatten().filter(|x| x.graph == real_graph);
-    log_write_nonfatal(&real_graph, &caller, act.as_ref(), &res.touched_ids, None, res.after_hash.as_deref());
+    log_write_nonfatal(&real_graph, &caller, act.as_ref(), &res.touched_ids, None, res.after_hash.as_deref(), false, &[]);
     Ok(0)
 }
 
 fn cmd_switch(a: &Args) -> Result<i32> {
     let target = a.graph.as_deref().ok_or_else(|| Error::cli("rgraph switch --graph <대상> <초안>: --graph <대상 graph.jsonl>이 필요합니다"))?;
     let draft = a.one("draft").unwrap_or("");
+    let resolved=workspace::resolve(Path::new(target));
+    let target=resolved.to_str().ok_or_else(||Error::cli("invalid graph path"))?;
     let res = splice::switch_draft(target, draft, a.option("--expect-hash"), a.option("--backup"), a.flag("--keep-draft"))?;
     for line in res.lines {
         say(&line);
@@ -1715,7 +1755,7 @@ fn cmd_switch(a: &Args) -> Result<i32> {
     let real_graph = path_string(&base::realpath(Path::new(target)));
     let caller = Caller::from_env();
     let act = sessions::active(&caller, false).ok().flatten().filter(|x| x.graph == real_graph);
-    log_write_nonfatal(&real_graph, &caller, act.as_ref(), &res.touched_ids, None, res.after_hash.as_deref());
+    log_write_nonfatal(&real_graph, &caller, act.as_ref(), &res.touched_ids, None, res.after_hash.as_deref(), false, &[]);
     Ok(0)
 }
 
@@ -1746,6 +1786,7 @@ fn main() {
         "hook" => cmd_hook(a.one("event").unwrap_or(""), a.option("--agent").and_then(Agent::parse)),
         cmd => {
             let ran = match cmd {
+                "workspace" => workspace::run(a.one("action").unwrap_or("")),
                 "init" => cmd_init(&a),
                 "on" => cmd_on(&a),
                 "off" => cmd_off(&a),
@@ -1769,6 +1810,7 @@ fn main() {
                 _ => cmd_survey(&a),
             };
             ran.unwrap_or_else(|e| {
+                let e=workspace::defer_single(&a,e);
                 eprintln!("rgraph: {e}");
                 1
             })

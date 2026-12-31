@@ -124,11 +124,11 @@ class ThreadTest(AgentCase):
         r = self.rgraph("outline", session=X, agent="codex", thread=T)
         self.assertFalse(r.stdout.startswith("연구 모드"))
 
-    def test_a_session_gets_the_mode_once_however_often_it_takes_over(self):
+    def test_each_agent_handoff_restores_context_even_on_return(self):
         k = self.turn_on(C, "data-q", thread=T)
         prompt = lambda sid: self.hook("prompt", self.codex(sid, "UserPromptSubmit", prompt="계속"), thread=T, env=CODEX_ENV)
         got = [bool(prompt(sid).stdout) for sid in (X, "019ec558-0000-7000-8000-000000000002", X, "019ec558-0000-7000-8000-000000000002")]
-        self.assertEqual(got, [True, True, False, False])
+        self.assertEqual(got, [True, True, True, True])
         self.assertEqual([e["e"] for e in self.log(k)].count("joined"), 4)
 
     def test_antigravity_hears_another_conversations_write_once_per_input(self):

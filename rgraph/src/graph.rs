@@ -61,17 +61,19 @@ pub fn valid_outcome_id(s: &str) -> bool {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Dated {
+    pub extra: Map<String, Value>,
     pub at: String,
     pub ts: Option<String>,
     pub text: String,
     pub reviewed_at: Option<String>,
     pub reviewed_ts: Option<String>,
     pub covers: Vec<String>,
+    pub partial: bool,
 }
 
 impl Dated {
     pub fn new(at: String, ts: Option<String>, text: String, covers: Vec<String>) -> Dated {
-        Dated { at, ts, text, reviewed_at: None, reviewed_ts: None, covers }
+        Dated { extra: Map::new(), at, ts, text, reviewed_at: None, reviewed_ts: None, covers, partial: false }
     }
 
     pub fn cover(&self, work_id: &str, idx: usize, o: &Outcome) -> Cover {
@@ -130,6 +132,7 @@ pub struct Show {
 
 #[derive(Clone, Debug, PartialEq, Eq)]
 pub struct Outcome {
+    pub extra: Map<String, Value>,
     pub id: Option<String>,
     pub at: String,
     pub ts: Option<String>,
@@ -237,7 +240,7 @@ pub struct Record {
 
 const KNOWN_KEYS: &[&str] = &[
     "kind", "id", "title", "text", "status", "at", "ts", "under", "in",
-    "positions", "need", "expect", "outcomes", "ref", "by", "why", "on",
+    "partial_position_ts", "positions", "need", "expect", "outcomes", "ref", "by", "why", "on",
     "replaces", "uses", "was", "body", "detail",
 ];
 
@@ -370,7 +373,7 @@ impl Record {
                 .positions
                 .iter()
                 .map(|p| {
-                    let mut pm = Map::new();
+                    let mut pm = p.extra.clone();
                     pm.insert("at".into(), json!(p.at));
                     if let Some(ts) = p.ts.as_deref().filter(|s| !s.is_empty()) {
                         pm.insert("ts".into(), json!(ts));
@@ -382,12 +385,17 @@ impl Record {
                     if let Some(rt) = p.reviewed_ts.as_deref().filter(|s| !s.is_empty()) {
                         pm.insert("reviewed_ts".into(), json!(rt));
                     }
+                    if p.partial { pm.insert("partial".into(), json!(true)); }
                     if !p.covers.is_empty() {
                         pm.insert("covers".into(), json!(p.covers));
                     }
                     Value::Object(pm)
                 })
                 .collect();
+            // Older writers preserve unknown record fields but discard new nested keys.
+            if let Some(ts) = self.position().filter(|p| p.partial).and_then(|p| p.ts.as_ref()) {
+                m.insert("partial_position_ts".into(), json!(ts));
+            }
             m.insert("positions".into(), Value::Array(ps));
         }
         if let Some(n) = self.need.as_deref().filter(|s| !s.is_empty()) {
@@ -401,7 +409,7 @@ impl Record {
                 .outcomes
                 .iter()
                 .map(|o| {
-                    let mut om = Map::new();
+                    let mut om = o.extra.clone();
                     if let Some(oid) = o.id.as_deref().filter(|s| !s.is_empty()) {
                         om.insert("id".into(), json!(oid));
                     }
@@ -515,11 +523,16 @@ impl Record {
                         return Err(format!("`positions[{idx}]`는 객체여야 함"));
                     };
                     positions.push(Dated {
+                        extra: extensions(m, &["at","ts","text","reviewed_at","reviewed_ts","partial","covers"]),
                         at: req_str_or_empty(m, "at").map_err(|e| format!("positions[{idx}].{e}"))?,
                         ts: opt_str(m, "ts").map_err(|e| format!("positions[{idx}].{e}"))?,
                         text: req_str_or_empty(m, "text").map_err(|e| format!("positions[{idx}].{e}"))?,
                         reviewed_at: opt_str(m, "reviewed_at").map_err(|e| format!("positions[{idx}].{e}"))?,
                         reviewed_ts: opt_str(m, "reviewed_ts").map_err(|e| format!("positions[{idx}].{e}"))?,
+                        partial: match m.get("partial") {
+                            None => false, Some(Value::Bool(b)) => *b,
+                            _ => return Err(format!("positions[{idx}].partial must be boolean")),
+                        },
                         covers: opt_str_vec(m, "covers").map_err(|e| format!("positions[{idx}].{e}"))?,
                     });
                 }
@@ -569,6 +582,7 @@ impl Record {
                         Some(_) => return Err(format!("`outcomes[{idx}].shows`는 배열이어야 함")),
                     }
                     outcomes.push(Outcome {
+                        extra: extensions(m, &["id","at","ts","text","bears","shows"]),
                         id: opt_str(m, "id").map_err(|e| format!("outcomes[{idx}].{e}"))?,
                         at: req_str_or_empty(m, "at").map_err(|e| format!("outcomes[{idx}].{e}"))?,
                         ts: opt_str(m, "ts").map_err(|e| format!("outcomes[{idx}].{e}"))?,
@@ -604,6 +618,11 @@ impl Record {
             Some(_) => return Err("`replaces`는 배열이어야 함".to_string()),
         }
 
+        if let Some(last) = positions.last_mut() {
+            if last.ts.is_some() && last.ts.as_deref() == o.get("partial_position_ts").and_then(Value::as_str) {
+                last.partial = true;
+            }
+        }
         let mut extra = Map::new();
         for (k, v) in o {
             if !KNOWN_KEYS.contains(&k.as_str()) {
@@ -641,6 +660,7 @@ impl Record {
 }
 
 pub struct Graph {
+    header: Map<String, Value>,
     pub path: String,
     pub schema: String,
     pub project: String,
@@ -659,6 +679,7 @@ impl Graph {
     pub fn build(path: &str, schema: String, project: String, records: IndexMap<String, Record>,
                  duplicates: Vec<Record>, bad_lines: Vec<(usize, String)>) -> Graph {
         let mut g = Graph {
+            header: Map::new(),
             path: path.to_string(),
             schema,
             project,
@@ -814,7 +835,7 @@ impl Graph {
     }
 
     /// Actionable staleness with explicit cause: flags immediately when a direct Work under `q`
-    /// has a newer unreviewed outcome or one reworded after its review (returning the DIRECT
+    /// has an unreviewed outcome or one reworded after its review (returning the DIRECT
     /// outcome date so it is never wrongly folded onto a child's newer date, and preserving
     /// partial `--hold --covers` isolation),
     /// while giving indirect ancestor Questions a 7-day grace window.
@@ -824,7 +845,7 @@ impl Graph {
         let (amended, fresh): (Vec<_>, Vec<_>) =
             self.unreviewed_direct_outcomes(q).into_iter().partition(|(w, idx, o)| cur.cover(&w.id, *idx, o) == Cover::Amended);
         let newest = |found: Vec<(&Record, usize, &Outcome)>| found.into_iter().map(|(_, _, o)| o.at.clone()).max();
-        if let Some(date) = newest(fresh).filter(|d| *d > cur.at) {
+        if let Some(date) = newest(fresh) {
             return Some(StaleReason::Direct(date));
         }
         if let Some(date) = newest(amended) {
@@ -840,6 +861,31 @@ impl Graph {
 
     pub fn effective_stale_date(&self, q: &Record) -> Option<String> {
         self.effective_stale(q).map(|r| r.date().to_string())
+    }
+
+    pub fn review_refs(&self, q: &Record) -> String {
+        let refs: Vec<_> = self.unreviewed_direct_outcomes(q).into_iter().take(5)
+            .map(|(w,i,o)| format!("{}@{}", o.qualified_ref(&w.id,i), outcome_hash(o))).collect();
+        if refs.is_empty() { "none".to_string() } else { refs.join(",") }
+    }
+
+    pub fn finish_hold(&mut self, id: &str) {
+        if self.records[id].position().is_some_and(|p| p.partial)
+            && self.unreviewed_direct_outcomes(&self.records[id]).is_empty() {
+            self.records.get_mut(id).unwrap().positions.last_mut().unwrap().partial = false;
+        }
+    }
+
+    pub fn add_position(&mut self, id: &str, mut next: Dated, explicit: bool) {
+        if explicit {
+            // Preserve previously reviewed results without crediting unseen ones to the new prose.
+            let waiting = self.unreviewed_direct_outcomes(&self.records[id]);
+            next.partial = waiting.iter().any(|(w,i,o)| next.cover(&w.id,*i,o) != Cover::Current);
+            let pending: HashSet<_> = waiting.iter().map(|(w,i,o)| o.qualified_ref(&w.id,*i)).collect();
+            let prior = self.direct_outcome_refs(id).into_iter().filter(|r| !pending.contains(r.split('@').next().unwrap())).collect();
+            crate::apply::merge_covers(&mut next.covers, prior);
+        }
+        self.records.get_mut(id).unwrap().positions.push(next);
     }
 
     /// Current direct Work outcome refs stamped with their content hash (`work#oN@hash8`) for
@@ -919,7 +965,7 @@ impl Graph {
     }
 
     /// Direct Work outcomes under `q` that are unreviewed: either newer than `q`'s latest position
-    /// (by date or intra-day `ts`) without a matching `covers` hash, OR previously covered by ref
+    /// (by date, or recorded after it by `ts`) without a matching `covers` hash, OR previously covered by ref
     /// whose content hash has since changed via `--amend`.
     pub fn unreviewed_direct_outcomes<'a>(&'a self, q: &Record) -> Vec<(&'a Record, usize, &'a Outcome)> {
         let mut out = Vec::new();
@@ -937,16 +983,8 @@ impl Graph {
                             // Compare uncovered outcomes against when the position prose itself was
                             // written `(p.at, p.ts)` rather than `reviewed_at`/`reviewed_ts`, so a
                             // partial `--hold --covers w#o2` never hides an uncovered `w#o3`.
-                            if o.at.as_str() > p.at.as_str() {
-                                true
-                            } else if o.at.as_str() == p.at.as_str() {
-                                match (o.ts.as_deref(), p.ts.as_deref()) {
-                                    (Some(ots), Some(pts)) => ots > pts,
-                                    _ => false,
-                                }
-                            } else {
-                                false
-                            }
+                            // `at` can be backdated or come from another time zone; `ts` cannot.
+                            p.partial || o.at > p.at || matches!((&o.ts, &p.ts), (Some(recorded), Some(written)) if recorded > written)
                         }
                     };
                 if newer {
@@ -1028,7 +1066,7 @@ impl Graph {
 
     /// Serializes the whole graph to canonical UTF-8 JSONL (meta header + one record per line).
     pub fn to_jsonl(&self) -> String {
-        let mut meta = Map::new();
+        let mut meta = self.header.clone();
         meta.insert("schema".into(), json!(if self.schema.is_empty() { SCHEMA } else { &self.schema }));
         if !self.project.is_empty() {
             meta.insert("project".into(), json!(self.project));
@@ -1072,7 +1110,9 @@ impl Graph {
             .join(format!(".{}.tmp.{}", base::file_name(p), std::process::id()));
         let content = self.to_jsonl();
         let hash = base::sha1_hex(content.as_bytes())[..12].to_string();
-        if let Err(e) = fs::write(&tmp, &content) {
+        use std::io::Write;
+        let mut file=fs::File::create_new(&tmp).map_err(|e|Error::os(&e,&tmp))?;
+        if let Err(e) = file.write_all(content.as_bytes()).and_then(|_|file.sync_all()) {
             let _ = fs::remove_file(&tmp);
             return Err(Error::os(&e, &tmp));
         }
@@ -1110,10 +1150,17 @@ pub fn lock_for(graph: &str) -> Result<base::Lock> {
             let _ = fs::write(&ignore, "*\n");
         }
     }
-    base::lock(&p)
+    let guard = base::lock(&p)?;
+    crate::workspace::check_target(&base::realpath(Path::new(graph)))?;
+    Ok(guard)
+}
+
+fn extensions(m: &Map<String, Value>, known: &[&str]) -> Map<String, Value> {
+    m.iter().filter(|(k,_)| !known.contains(&k.as_str())).map(|(k,v)| (k.clone(),v.clone())).collect()
 }
 
 pub fn parse(text: &str, path: &str) -> Graph {
+    let mut header = Map::new();
     let mut schema = String::new();
     let mut project = String::new();
     let mut records: IndexMap<String, Record> = IndexMap::new();
@@ -1132,6 +1179,7 @@ pub fn parse(text: &str, path: &str) -> Graph {
         if let Some(s) = o.get("schema").and_then(Value::as_str) {
             if schema.is_empty() {
                 schema = s.to_string();
+                header = extensions(&o, &["schema","project"]);
             }
             if let Some(p) = o.get("project").and_then(Value::as_str) {
                 project = p.to_string();
@@ -1149,7 +1197,9 @@ pub fn parse(text: &str, path: &str) -> Graph {
             Err(why) => bad_lines.push((line_no, format!("{} ({why})", base::take(trimmed, 80)))),
         }
     }
-    Graph::build(path, schema, project, records, duplicates, bad_lines)
+    let mut g = Graph::build(path, schema, project, records, duplicates, bad_lines);
+    g.header = header;
+    g
 }
 
 /// Read a v3 `graph.jsonl`, refusing anything that does not declare `research-graph/v3`.
@@ -1182,6 +1232,24 @@ fn is_graph_jsonl(p: &Path) -> bool {
 
 /// Every v3 `graph.jsonl` up to three folders under `dir`, bounded for fast hook lookup.
 pub fn find_under(dir: &Path) -> Vec<PathBuf> {
+    let start = base::realpath(dir);
+    let mut found=scan(&start);
+    for p in &mut found { *p=crate::workspace::resolve(p); }
+    if let Some(p)=crate::workspace::active(&start) {
+        if !found.contains(&p){found.push(p);}
+    }
+    if !found.is_empty(){return found}
+    let Some(tree)=start.ancestors().find(|p|p.join(".git").exists()) else{return found};
+    for parent in start.ancestors(){
+        if let Some(active)=crate::workspace::active(parent){return vec![active]}
+        let p=parent.join("research/graph.jsonl");
+        if p.is_file() && is_graph_jsonl(&p){return vec![p]}
+        if parent==tree {break}
+    }
+    found
+}
+
+fn scan(dir: &Path) -> Vec<PathBuf> {
     let mut found = Vec::new();
     let mut visited = 0usize;
     let mut stack = vec![(dir.to_path_buf(), 0usize)];
@@ -1203,7 +1271,7 @@ pub fn find_under(dir: &Path) -> Vec<PathBuf> {
             if name.starts_with('.') || SKIP_DIRS.contains(&name.as_str()) {
                 continue;
             }
-            if e.file_type().is_ok_and(|t| t.is_dir()) {
+            if e.file_type().is_ok_and(|t| t.is_dir()) && !e.path().join(".git").exists() {
                 subdirs.push(e.path());
             }
         }

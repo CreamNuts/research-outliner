@@ -29,14 +29,25 @@ Pick the path from the survey and tell the user in one line which one and why:
   - **B-2 (Tidy & Catch up)** if `survey` shows **violations (`위반 N건`)**, **warnings (`권고 M건`)**, stale
     `running`/`planned` Works whose logs show they already finished, or log-dump prose: repairing existing records
     is allowed here.
-- A `graph.draft.jsonl` already present means an import was left half done: show the user its state
-  (`rgraph --graph <draft> outline`, `rgraph --graph <draft> check`) and ask whether to continue it or start over.
+- A `graph.draft.jsonl` already present means an import was left half done: inspect it (`rgraph --graph <draft> outline`,
+  `rgraph --graph <draft> check`). `<graph dir>/.graph/draft-base` holds the fingerprint `graph.jsonl` had when the draft
+  was copied (`none` when there was no graph). Continue the draft only when that still matches the survey. When it differs
+  or the file is missing, another conversation may have written since: carry the draft's additions over to `graph.jsonl`
+  with CLI edits, and never switch.
+
+Keeping the graph in order is your job, so do not ask the user to approve a plan, a count or a tidy-up. Ask only what
+the sources cannot answer about the research itself, such as the root question of a new project.
+
+Keep the bulk out of this conversation. On path B, give each branch to one subagent that reads the records
+(`rgraph show … --full`) and the sources, writes an `rgraph apply` file (`rgraph apply --schema`) under
+`<graph dir>/.graph/import/`, and returns its path with a summary of at most five lines. Use the graph_hash from `rgraph find --json --limit 1` before reading as the payload expect_hash. Refresh the affected branch after any conflict. Run `rgraph apply --maintenance --dry-run <file>`,
+then `rgraph apply --maintenance <file>`. Open single records yourself only to settle a doubt in a summary.
 
 ## Ground rules, for every path
 
 - **Protect live `graph.jsonl` from clobbering concurrent sessions.**
-  - For **Path A (initial build)** or an **offline/exclusive** restructuring where no other research session is writing to `graph.jsonl`, do all work in `<graph dir>/graph.draft.jsonl` (per-branch fragments in `<graph dir>/.graph/import/<question-id>.jsonl`) and only switch after the user says yes (verify `graph.jsonl` has not changed since you copied it).
-  - For **Path B (catch-up / tidy on a live `graph.jsonl`)**, prefer atomic CLI commands directly on `graph.jsonl` (`rgraph add`, `rgraph outcome --amend <번호>`, `rgraph set --append-detail`, `rgraph position`) after confirming the edit plan with the user, so `.graph/lock` serializes writes safely and active sessions receive change notifications instead of being overwritten by a stale draft.
+  - For **Path A (initial build)** or an **offline/exclusive** restructuring where no other research session is writing to `graph.jsonl`, do all work in `<graph dir>/graph.draft.jsonl` (per-branch fragments in `<graph dir>/.graph/import/<question-id>.jsonl`) and switch once the draft has 0 violations. When you start the draft, write the fingerprint of the `graph.jsonl` you copied (`none` for Path A) to `<graph dir>/.graph/draft-base`; the switch takes its `--expect-hash` from there, never from a later survey.
+  - For **Path B (catch-up / tidy on a live `graph.jsonl`)**, prefer atomic CLI commands directly on `graph.jsonl` (`rgraph add`, `rgraph outcome --amend <번호>`, `rgraph set --append-detail`, `rgraph position`), so `.graph/lock` serializes writes safely and active sessions receive change notifications instead of being overwritten by a stale draft.
   - If `<graph dir>/.graph/.gitignore` is missing, create it holding `*`, so git never sees working state.
 - **Write from the sources, never from memory or inference.** Read `rewrite.md` in this skill's folder
   (`${CLAUDE_SKILL_DIR}/rewrite.md` in Claude Code) before writing any record and pass its absolute path to every
@@ -62,9 +73,9 @@ Pick the path from the survey and tell the user in one line which one and why:
 
 ## A. Build an initial `graph.jsonl`
 
-1. Read the project's README, instruction files, design docs, and any reference files the user named. Propose the
-   root question (`<root-question-id>` and one answerable sentence), the initial branch list (in date/topic order),
-   and the target language in one concise message, and confirm scope with the user before writing.
+1. Read the project's README, instruction files, design docs, and any reference files the user named. If they state what
+   the project is trying to find out, take the root question (`<root-question-id>` and one answerable sentence) from
+   them. If they do not, ask the user that one question. Choose the initial branches (in date/topic order) yourself.
 2. Initialize `<graph dir>/graph.draft.jsonl` (default `<project>/research/graph.draft.jsonl`) with the root
    Question:
    ```sh
@@ -93,14 +104,12 @@ Pick the path from the survey and tell the user in one line which one and why:
 
 1. Inspect `rgraph check` (use `rgraph check --all` to expand grouped warnings) and `rgraph outline`.
    Check `rgraph where --json --compact` (`other_sessions`) to see whether another research session is active on this graph.
-   - **If another session is active (live graph — recommended default):** skip `graph.draft.jsonl`; after confirming the plan with the user, apply targeted atomic CLI edits directly to `graph.jsonl` (`rgraph add`, `rgraph outcome` / `rgraph outcome --amend <번호> --expect-hash <hash>`, `rgraph set` / `--append-detail`, `rgraph position`), then verify with `rgraph check`.
-   - **If no other session is active and you are doing a large multi-branch rewrite:** note the 12-hex fingerprint (`지문`) printed by `rgraph survey`, copy `graph.jsonl` to `graph.draft.jsonl`, work in `<draft>`, and promote it atomically inside `.graph/lock` via `rgraph switch --graph <target> <draft> --expect-hash <12-hex>`.
+   - **If another session is active (live graph — recommended default):** skip `graph.draft.jsonl`; use `rgraph apply --maintenance` with equivalent targeted operations on `graph.jsonl` (`rgraph add`, `rgraph outcome` / `rgraph outcome --amend <번호> --expect-hash <hash>`, `rgraph set` / `--append-detail`, `rgraph position`), then verify with `rgraph check`.
+   - **If no other session is active and you are doing a large multi-branch rewrite:** note the 12-hex fingerprint (`지문`) printed by `rgraph survey`, write it to `<graph dir>/.graph/draft-base`, copy `graph.jsonl` to `graph.draft.jsonl`, work in `<draft>`, and promote it as "Switch and report" says.
 2. **B-1. Ordinary catch-up (0 violations, 0 warnings):**
    - Read only sources newer than the graph's latest date from `survey`.
    - Add new records, outcomes, and positions using `rgraph add|outcome|position|set` (targeting `graph.jsonl` on a live graph, or `--graph <draft>` when working offline) following `rewrite.md`. Do not rewrite clean existing records.
 3. **B-2. Tidy & catch up (violations, warnings, stale `running`/`planned` Works, or log-dump prose):**
-   - Report the counts (`위반 N건`, `권고 M건`, stale Works) to the user and confirm tidying alongside catch-up
-     (skip asking if the user already asked to tidy/clean up).
    - Inspect reports, run logs, and git history to fix violations, close stale Works whose logs show they finished,
      rewrite dense log-dump sentences into natural-language prose (use `rgraph outcome --amend <번호>` to fix an outcome in place while keeping its original line in `detail`, and `rgraph set --append-detail` to add details without overwriting), and synthesize `position` on open parent
      questions. Preserve existing ids directly or in `was` when merging records.
@@ -108,25 +117,24 @@ Pick the path from the survey and tell the user in one line which one and why:
      assemble with `rgraph splice --graph <draft> <fragments...>`.
 4. Run `rgraph check` (or `rgraph --graph <draft> check`) until violations are 0 and warnings are addressed.
 
-## Switch (only after the user says yes)
+## Switch and report
 
-1. Report in the user's language:
-   - records before and after, by kind (`Question`, `Claim`, `Work`, `Decision`);
-   - which branches were created, caught up, or tidied;
-   - what stayed empty (when no source existed);
-   - the `rgraph --graph <draft> check` result (violations and remaining warnings, if any).
-
-   Offer the draft to inspect (`rgraph --graph <draft> outline`).
-2. On yes:
-   - Promote `<draft>` atomically inside `.graph/lock` (never use a bare `mv`, which races concurrent writes):
-     ```sh
-     # Path A (no existing graph.jsonl):
-     rgraph switch --graph <graph dir>/graph.jsonl <graph dir>/graph.draft.jsonl --expect-hash none
-     # Path B (replacing an existing graph.jsonl; add --backup <graph dir>/graph.prev.jsonl if untracked or dirty):
-     rgraph switch --graph <graph dir>/graph.jsonl <graph dir>/graph.draft.jsonl --expect-hash <12-hex-from-survey>
-     ```
-   - Delete `<graph dir>/.graph/import/` (and any leftover draft).
+1. When the draft has 0 violations, promote it atomically inside `.graph/lock` (never use a bare `mv`, which races concurrent writes):
+   ```sh
+   # Path A (no existing graph.jsonl):
+   rgraph switch --graph <graph dir>/graph.jsonl <graph dir>/graph.draft.jsonl --expect-hash none
+   # Path B (replacing an existing graph.jsonl; the hash in the name keeps every earlier backup):
+   rgraph switch --graph <graph dir>/graph.jsonl <graph dir>/graph.draft.jsonl --expect-hash <draft-base> --backup <graph dir>/.graph/graph-<draft-base>.jsonl
+   ```
+   - If the switch is refused because `graph.jsonl` appeared or changed, do not rerun it with the new fingerprint the
+     message prints. Carry the draft's additions over with CLI edits.
+   - Then delete `<graph dir>/.graph/import/`, `<graph dir>/.graph/draft-base` and any leftover draft.
    - Do not commit unless the user asks.
+2. Report in the user's language:
+   - records before and after, by kind (`Question`, `Claim`, `Work`, `Decision`);
+   - which branches were created, caught up, or tidied, and where the previous file is kept;
+   - what stayed empty (when no source existed);
+   - the `rgraph check` result (violations and remaining warnings, if any).
 3. Point to the start skill (`/research:research-start`; `$research:research-start` in Codex, `/research-start` in
    Antigravity) to begin research mode, `research-where` to inspect session direction, and `research-explain` to
    explain how the method works and what is blocking it.

@@ -60,7 +60,7 @@ class V006FeaturesTest(ProjectCase):
                          "--at", "2026-12-01", "--done", session=SID)
         self.assertEqual(r1.returncode, 0, r1.stderr)
         self.assertIn("`o1`", r1.stdout)
-        self.assertIn("`rgraph position data-q --hold`", r1.stdout)
+        self.assertIn("`rgraph position data-q --hold --covers fetch-more-stations#o1@", r1.stdout)
 
         # 2. `--amend o1` targets by stable outcome ID
         r_am = self.rgraph("outcome", "fetch-more-stations", "--amend", "o1",

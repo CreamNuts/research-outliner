@@ -51,7 +51,10 @@ class AmendedAfterReviewTest(PromptCase):
         self.rgraph("outcome", "w-snow", "--amend", "o1", "적설 오차는 2.4도였다.", session=SID)
         self.assertIn(self.HOLD, self.snow_warnings())
         wrap = json.loads(self.rgraph("where", "--json", session=SID).stdout)["wrap"]
-        self.assertEqual([w for w in wrap if "`snow-q`" in w], ["질문 `snow-q`에서 확인한 결과(2026-01-02)가 그 뒤 수정되었습니다"])
+        told = [w for w in wrap if "`snow-q`" in w]
+        self.assertEqual(len(told), 1)
+        self.assertIn("수정되었습니다", told[0])
+        self.assertIn(self.HOLD, told[0])
 
     def test_a_link_added_to_a_reviewed_outcome_keeps_the_review(self):
         self.ok("add", "claim", "snow-hurts", "--text", "적설은 오차를 키운다.", "--under", "snow-q")

@@ -7,14 +7,14 @@ use crate::graph::{self, parse, SCHEMA};
 use indexmap::IndexMap;
 use std::fs;
 use std::path::{Path, PathBuf};
-use std::process::Command;
+
 use std::time::Duration;
 
 const SOURCE_DIRS: [&str; 8] = ["logs", "reports", "artifacts", "docs", "notes", "experiments", "results", "research"];
 const SKIP: [&str; 9] = ["node_modules", "__pycache__", "venv", ".venv", "site-packages", ".git", ".graph", "data", "runs"];
 
 fn git(root: &Path, args: &[&str]) -> String {
-    let mut cmd = Command::new("git");
+    let mut cmd = crate::workspace::git_command();
     cmd.arg("-C").arg(root).args(args);
     match base::output(&mut cmd, Duration::from_secs(30)) {
         Some((true, out)) => base::strip(&String::from_utf8_lossy(&out)).to_string(),
@@ -107,7 +107,10 @@ pub fn survey(start: &Path) -> Vec<String> {
     let mut out = vec![format!("프로젝트 {}", root.display())];
 
     let mut latest = String::new();
-    let found = graphs(&start);
+    let mut found = graphs(&start);
+    for p in crate::graph::find_under(&start) {
+        if !found.contains(&p) { found.push(p); }
+    }
     if found.is_empty() {
         out.push("그래프: 없음 (graph.jsonl을 찾지 못함)".to_string());
     } else {

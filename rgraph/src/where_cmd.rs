@@ -46,7 +46,7 @@ pub fn session_focus(g: &Graph, s: &Session) -> Focus {
     let mut all_homes: HashSet<String> = HashSet::new();
     for e in &s.events {
         match e.e.as_str() {
-            "write" => {
+            "write" if !e.maintenance => {
                 if let Some(p) = e.primary.as_deref().filter(|s| !s.is_empty()) {
                     if let Some(h) = g.get(p).and_then(|r| g.home(&r.id)) {
                         all_homes.insert(h.to_string());
@@ -75,7 +75,7 @@ pub fn session_focus(g: &Graph, s: &Session) -> Focus {
 
     for e in s.events.iter().rev() {
         match e.e.as_str() {
-            "write" => {
+            "write" if !e.maintenance => {
                 let target_ids: Vec<&str> = match e.primary.as_deref().filter(|s| !s.is_empty()) {
                     Some(p) => vec![p],
                     // Forward order so legacy multi-ID `[primary, linked_work]` logs put primary first.
@@ -185,6 +185,7 @@ fn q_brief(g: &Graph, q: &Record) -> Value {
         "text": cut(&q.text, 120),
         "status": q.status,
         "position": pos,
+        "partial": q.position().is_some_and(|p| p.partial),
         "stale": g.effective_stale_date(q),
     })
 }
@@ -214,6 +215,7 @@ fn q_compact(g: &Graph, q: &Record, written: &HashSet<&str>, slim_text: bool) ->
     }
     m.insert("status".into(), json!(q.status));
     m.insert("position".into(), json!(pos));
+    m.insert("partial".into(), json!(q.position().is_some_and(|p| p.partial)));
     m.insert("stale".into(), json!(g.effective_stale_date(q)));
     if written.contains(q.id.as_str()) {
         m.insert("in_session".into(), json!(true));
@@ -230,6 +232,9 @@ fn outcome_brief(o: &Outcome) -> Value {
         .map(|s| json!({"dir": s.dir, "path": s.path, "caption": cut(&s.caption, 80)}))
         .collect();
     let mut m = Map::new();
+    for key in ["origin", "uid"] {
+        if let Some(v) = o.extra.get(key) { m.insert(key.into(), v.clone()); }
+    }
     if let Some(oid) = o.id.as_deref().filter(|s| !s.is_empty()) {
         m.insert("id".into(), json!(oid));
     }
@@ -268,8 +273,14 @@ fn work_brief(
         m.insert("under".into(), json!(r.under));
         m.insert("under_title".into(), json!(under_title));
     }
+    if !r.uses.is_empty() { m.insert("uses".into(), json!(r.uses.iter().take(3).collect::<Vec<_>>())); }
+    if let Some(old) = r.replaces.first() {
+        m.insert("replaces".into(), json!([{"id":old.id, "why":old.why.as_ref().map(|s| cut(s,100))}]));
+    }
     m.insert("latest_date".into(), json!(r.latest_date()));
-    if !(compact && is_done) {
+    if compact && is_done {
+        if let Some(goal) = &r.expect { m.insert("expect".into(), json!(cut(goal,80))); }
+    } else {
         m.insert("need".into(), json!(r.need.as_deref().map(|s| cut(s, 120))));
         m.insert("expect".into(), json!(r.expect.as_deref().map(|s| cut(s, 120))));
     }
@@ -380,6 +391,8 @@ fn decision_brief(d: &Record) -> Value {
         "text": cut(&d.text, 140),
         "under": d.under,
         "by": d.by,
+        "status": d.status,
+        "why": d.why.as_deref().map(|s| cut(s, 100)),
         "on": d.on,
         "at": d.at,
     })
@@ -396,6 +409,9 @@ fn made_decision_brief(g: &Graph, d: &Record, compact: bool, primary_focus: Opti
     if let Some(why) = d.why.as_deref().filter(|s| !s.is_empty()) {
         m.insert("why".into(), json!(cut(why, limit)));
     }
+    m.insert("by".into(), json!(d.by));
+    m.insert("status".into(), json!(d.status));
+    m.insert("on".into(), json!(d.on));
     m.insert("at".into(), json!(d.at));
     if !compact || g.home(&d.id) != primary_focus {
         m.insert("under".into(), json!(d.under));
@@ -683,28 +699,60 @@ fn build_recent_decisions(g: &Graph, primary_focus: Option<&str>, compact: bool)
         .map(|d| (d, primary_focus.is_some_and(|p| g.home(&d.id) == Some(p))))
         .collect();
     ds.sort_by(|a, b| (b.1, b.0.latest_date(), b.0.latest_ts(), b.0.line).cmp(&(a.1, a.0.latest_date(), a.0.latest_ts(), a.0.line)));
+    if let Some(i) = ds.iter().position(|(d,_)| d.by.as_deref()==Some("user")) {
+        ds[..=i].rotate_right(1);
+    }
     ds.into_iter()
         .take(RECENT_DECISIONS_CAP)
         .map(|(d, _)| made_decision_brief(g, d, compact, primary_focus))
         .collect()
 }
 
+fn missing_position(id: &str, refs: &str) -> String {
+    format!("질문 `{id}`에 결과가 있는데 현재 입장(position)이 없습니다 — `rgraph position {id} \"…\" --covers {refs}`")
+}
+
+/// Names the results in `waiting` that `q`'s position has not taken in. The `--hold` it offers
+/// covers only those, so results recorded since stay unreviewed.
+pub fn unreviewed_notice(q: &Record, waiting: &[(&Record, usize, &Outcome)]) -> Option<String> {
+    const NAMED: usize = 5;
+    if waiting.is_empty() {
+        return None;
+    }
+    let id = &q.id;
+    let named: Vec<String> = waiting.iter().take(NAMED).map(|(w, idx, o)| format!("{}@{}",o.qualified_ref(&w.id, *idx),crate::graph::outcome_hash(o))).collect();
+    if q.positions.is_empty() {
+        return Some(missing_position(id,&named.join(",")));
+    }
+    let more = if waiting.len() > NAMED { format!(" (먼저 {NAMED}개)") } else { String::new() };
+    Some(format!(
+        "질문 `{id}`의 입장에 아직 반영하지 않은 결과 {}개{more} — 그대로면 `rgraph position {id} --hold --covers {}`, 바뀌었으면 같은 범위에서 --hold를 새 입장 문장으로 교체",
+        waiting.len(),
+        named.join(",")
+    ))
+}
+
+/// What the position of an open Question still owes its results, with the command that settles it.
+fn position_due(g: &Graph, q: &Record) -> Option<String> {
+    if q.kind != "Question" || q.status != "open" {
+        return None;
+    }
+    let id = &q.id;
+    if q.positions.is_empty() {
+        return g.latest_outcome_date(id).map(|_| missing_position(id,&g.review_refs(q)));
+    }
+    let settle = format!("검토 후 `rgraph position {id} --hold --covers {}` 또는 같은 범위로 새 입장",g.review_refs(q));
+    match g.effective_stale(q)? {
+        StaleReason::Direct(_) => unreviewed_notice(q, &g.unreviewed_direct_outcomes(q)),
+        StaleReason::Amended(date) => Some(format!("질문 `{id}`에서 확인한 결과({date})가 그 뒤 수정되었습니다 — {settle}")),
+        StaleReason::Ancestor(date) => Some(format!("질문 `{id}`의 입장이 하위 질문의 최신 결과({date})보다 오래되었습니다 — {settle}")),
+    }
+}
+
 fn build_wrap(g: &Graph, current: Option<&Session>, touched_ids: &[String]) -> Vec<String> {
     let Some(s) = current else { return Vec::new() };
     let mut wrap = Vec::new();
-    for qid in touched_ids {
-        if let Some(q) = g.get(qid).filter(|r| r.kind == "Question" && r.status == "open") {
-            if q.positions.is_empty() {
-                wrap.push(format!("질문 `{}`에 현재 입장(position)이 없습니다", q.id));
-            } else if let Some(reason) = g.effective_stale(q) {
-                let date = reason.date();
-                wrap.push(match reason {
-                    StaleReason::Amended(_) => format!("질문 `{}`에서 확인한 결과({date})가 그 뒤 수정되었습니다", q.id),
-                    _ => format!("질문 `{}`의 입장이 최신 결과({date})보다 오래되었습니다", q.id),
-                });
-            }
-        }
-    }
+    wrap.extend(touched_ids.iter().filter_map(|qid| position_due(g, g.get(qid)?)));
     for wid in s.ids("write") {
         if let Some(w) = g.get(&wid).filter(|r| r.kind == "Work" && r.status == "running" && r.outcomes.is_empty()) {
             wrap.push(format!("진행 중인 작업 `{}`에 아직 outcome이 없습니다", w.id));
@@ -1181,13 +1229,22 @@ fn trim_one_step(g: &Graph, root: &mut Value, ctx: &TrimContext, omitted: &mut V
     if demote_secondary_focus(g, root, omitted) {
         return TrimOutcome::DemotedSecondaryFocus;
     }
-    let trimmed = trim_peripheral_session(root)
-        || trim_secondary_map(root, ctx)
-        || trim_secondary_evidence(root)
-        || trim_milestones(g, root, MilestoneTrim::AboveFloor)
-        || trim_siblings_and_pending(root)
-        || trim_focus_works(g, root)
-        || trim_emergency(g, root, ctx, omitted);
+    if trim_peripheral_session(root) || trim_secondary_map(root, ctx) || trim_secondary_evidence(root)
+        || trim_milestones(g, root, MilestoneTrim::AboveFloor) || trim_siblings_and_pending(root) {
+        return TrimOutcome::Trimmed;
+    }
+    if pop_top(root,"changed_since_previous_prompt",1,false) || pop_top(root,"continuity",7,false) {
+        if !omitted.iter().any(|s| s=="일부 변경·맥락 생략") { omitted.push("일부 변경·맥락 생략".into()); }
+        return TrimOutcome::Trimmed;
+    }
+    if trim_focus_works(g,root) { return TrimOutcome::Trimmed; }
+    for key in ["continuity","changed_since_previous_prompt"] {
+        if pop_top(root,key,1,false) {
+            if !omitted.iter().any(|k| k==key) { omitted.push(key.into()); }
+            return TrimOutcome::Trimmed;
+        }
+    }
+    let trimmed = trim_emergency(g, root, ctx, omitted);
     if trimmed { TrimOutcome::Trimmed } else { TrimOutcome::None }
 }
 
@@ -1404,7 +1461,27 @@ pub fn build_opts(g: &Graph, current: Option<&Session>, compact: bool) -> Value 
         .collect();
 
     let my_touched_set: HashSet<&str> = touched_ids.iter().map(String::as_str).collect();
-    let mut peer_rows: Vec<(bool, String, Value)> = sessions::all_sessions(&g.path)
+    let sessions = sessions::all_sessions(&g.path);
+    // A bounded delta relative to the previous prompt, never a fabricated visual-view checkpoint.
+    let mut changed = Vec::new();
+    if let (Some(s),Some(id)) = (current,primary) {
+        let mut prompts = s.events.iter().rev().filter(|e| matches!(e.e.as_str(),"seen"|"on"|"joined"|"write"));
+        let since = match prompts.next() {
+            Some(e) if e.e=="on" => Some(e),
+            _ => prompts.find(|e| e.e=="seen" || e.e=="on"),
+        };
+        if let Some(since) = since {
+            let mut updates: Vec<_> = sessions.iter().flat_map(|peer| peer.events.iter())
+                .filter(|e| e.e=="write" && e.t>since.t && !e.maintenance).collect();
+            updates.sort_by(|a,b| b.t.cmp(&a.t));
+            let mut seen = HashSet::new();
+            for r in updates.iter().flat_map(|e| &e.ids).filter_map(|i| g.get(i))
+                .filter(|r| g.home(&r.id)==Some(id) && seen.insert(&r.id)).take(4) {
+                changed.push(json!({"id":r.id,"status":r.status,"summary":write_summary(r)}));
+            }
+        }
+    }
+    let mut peer_rows: Vec<(bool, String, Value)> = sessions
         .into_iter()
         .filter(|s| s.on() && is_recent_session(s) && current.is_none_or(|c| c.key != s.key))
         .map(|s| {
@@ -1509,6 +1586,11 @@ pub fn build_opts(g: &Graph, current: Option<&Session>, compact: bool) -> Value 
             "primary_focus": primary,
         }))),
     );
+    if !changed.is_empty() { m.insert("changed_since_previous_prompt".into(),json!(changed)); }
+    if current.is_some_and(Session::hook_unconfirmed) { m.insert("prompt_hook_unconfirmed".into(), json!(true)); }
+    if let Some(id) = primary {
+        m.insert("continuity".into(), json!(crate::text::continuity(g,id)));
+    }
     m.insert("wrap".into(), Value::Array(wrap.into_iter().map(Value::String).collect()));
     m.insert("milestones_scope".into(), json!(milestones_scope));
     m.insert("milestones".into(), Value::Array(milestones));
@@ -1546,6 +1628,7 @@ pub fn build_opts(g: &Graph, current: Option<&Session>, compact: bool) -> Value 
         has_focus,
         compact,
     };
+    if let Some(status) = crate::workspace::status(&g.path) { m.insert("workspace".into(), status); }
     let mut root = Value::Object(m);
     enforce_budget(
         g,

@@ -43,7 +43,7 @@ impl Error {
         }
         let kind = match e.kind() {
             io::ErrorKind::NotFound => "FileNotFoundError",
-            io::ErrorKind::PermissionDenied => "PermissionError",
+            io::ErrorKind::PermissionDenied | io::ErrorKind::ReadOnlyFilesystem => "PermissionError",
             _ => "OSError",
         };
         let msg = match e.raw_os_error() {
@@ -307,9 +307,14 @@ pub fn lock(path: &Path) -> Result<Lock> {
         fs::create_dir_all(dir).map_err(|e| Error::os(&e, dir))?;
     }
     let f = OpenOptions::new().create(true).read(true).write(true).open(path).map_err(|e| Error::os(&e, path))?;
-    // SAFETY: f is an open file descriptor; LOCK_EX blocks until acquired.
-    if unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX) } != 0 {
-        return Err(Error::os(&io::Error::last_os_error(), path));
+    // SAFETY: f is an open file descriptor; LOCK_NB lets us bound contention, including hooks.
+    let start = Instant::now();
+    while unsafe { libc::flock(f.as_raw_fd(), libc::LOCK_EX | libc::LOCK_NB) } != 0 {
+        let e = io::Error::last_os_error();
+        if e.kind() != io::ErrorKind::WouldBlock || start.elapsed() >= Duration::from_secs(3) {
+            return Err(Error::os(&e, path));
+        }
+        thread::sleep(Duration::from_millis(15));
     }
     Ok(Lock(f))
 }

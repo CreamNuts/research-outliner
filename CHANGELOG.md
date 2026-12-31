@@ -4,6 +4,42 @@ All notable changes to the `research` plugin and `rgraph` CLI are documented in 
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.0] - 2026-12-27
+
+The agent now carries research decisions and evidence across context resets and can share
+one local graph across linked Git worktrees. Existing `research-graph/v3` files need no migration.
+
+### Added
+
+- `rgraph workspace share` enables shared memory explicitly. `status`, `import`, `export` and
+  `flush` let the agent check pending writes and exchange checkout snapshots. Flush and verify
+  pending work before deleting a checkout.
+- Git-backed outcomes can include a unique identifier, commit, branch, worktree identifier and
+  dirty-state flag. The visual skills use this information to distinguish earlier results from
+  current code.
+- `rgraph apply --maintenance` and MCP `maintenance: true` keep backlog edits from changing focus.
+  Review reminders name specific outcome versions and back off when ignored.
+- `show` traces supporting and contrary evidence, decisions and replacements. `where` includes
+  recent changes and next criteria. `research-explain` can focus on a mechanism, comparison,
+  diagnosis or rationale.
+
+### Changed
+
+- Compaction and handoffs restore the active question, user decisions and relevant evidence.
+  A recent same-agent resume can use a shorter reminder when the graph is unchanged.
+- The agent reviews new results during the conversation. Explicit `--covers` references and
+  partial positions leave unseen results open. Import checks the original fingerprint before
+  promoting a draft and keeps a backup when replacing a graph.
+
+### Fixed
+
+- Project discovery checks conversation pointers against the current workspace. Returning agents
+  recover their context even when another agent has already seen the same prompt.
+- A read-only session log no longer suppresses available hook context. Damaged graphs block
+  normal summaries. Moving a graph with its journal preserves request deduplication.
+- Same-day and backdated results recorded after a review remain visible as unreviewed.
+  Review hints reject cross-branch coverage and avoid acknowledging later amendments.
+
 ## [0.0.9] - 2026-12-24
 
 Prompts after a write now name the next command. The schema is unchanged (`research-graph/v3`).

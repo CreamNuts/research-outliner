@@ -1,6 +1,6 @@
 ---
 name: research-explain
-description: Explain intuitively how this research project's method actually works and what the current bottleneck/status is, combining graph state (rgraph where --json), live conversation context, and real code/logs into a visual 4-act storyboard with plain action language and simple 2D SVG diagrams. Only when the user invokes it by name (/research:research-explain in Claude Code, $research:research-explain in Codex, /research-explain in Antigravity).
+description: Explain intuitively how this research project's method actually works and what the current bottleneck/status is, combining graph state (rgraph where --json), live conversation context, and real code/logs into a question-specific visual explanation with plain action language and simple 2D SVG diagrams. Only when the user invokes it by name (/research:research-explain in Claude Code, $research:research-explain in Codex, /research-explain in Antigravity).
 argument-hint: "[focus or topic, e.g. method / status / png]"
 disable-model-invocation: true
 allowed-tools: Bash(rgraph:*)
@@ -11,6 +11,12 @@ allowed-tools: Bash(rgraph:*)
 Current deterministic graph snapshot for this conversation:
 
 !`rgraph where --json --compact 2>&1`
+
+Compare `workspace.code` with each relevant outcome's `origin` when available.
+Check evidence in the executing checkout. A different HEAD, a dirty tree or missing provenance
+requires verification before attributing an older result to the current code. A missing figure
+does not erase its recorded result. Exclude pending writes from confirmed results. Surface
+these distinctions only when they affect the answer, without exposing local paths.
 
 User focus / topic / format request: `$ARGUMENTS`
 
@@ -24,12 +30,26 @@ Never pipe `rgraph where --json` through `head` or `tail` (truncating JSON break
 truncates stdout, redirect to a per-invocation file such as `<graph dir>/.graph/where.json` (or `where-<short>.json`
 using the session short id when another session is active) and read it with your file-reading tool (never `cat` in shell).
 
+## Shared research context
+
+Use `session.primary_focus` and `continuity` for the same branch as the recovery hook. Confirm stale positions against pending results. Treat linked earlier attempts as context, never as a change of focus. When budget trimming removes a needed reason, read only `rgraph show <question>` (decision and replacement history), `rgraph show <claim>` (evidence in both directions) or the relevant Work. Never infer approval from a pending Decision or adoption from a supported Claim. A structural error means the graph cannot support a conclusion. Surface the error and use only clearly marked independent evidence.
+
 ## Role (distinct from `research-where`)
 
 - **`research-where`** answers *"프로젝트 전체에서 이 세션이 지금 **어디**를 하고 있는가?"* (compact ~750px milestone & branch compass).
 - **`research-explain`** answers *"우리 **방법론이 실제로 어떻게 돌아가고**, 지금 **무슨 상황·병목**인가?"* (intuitive 4-act visual storyboard).
 
-Use the user's optional focus/topic argument to scope depth without breaking the 4-act flow:
+Choose the explanation from the question. These focused formats override the default four acts, card counts, height target and Markdown fallback structure. Preserve the requested delivery format and evidence rules. Keep each sentence to one idea.
+- “처음부터”, “하나씩” — show only the first input, one concrete operation and its output, then pause. Continue the same example one step per follow-up unless the user explicitly asks for all steps.
+- “기존 방법과 차이” — run the same input down two aligned paths, highlighting the first changed operation and resulting difference.
+- “왜” — show the original problem, failed approach and evidence for the choice. Separate recorded rationale from inferred possibilities.
+- “어떻게” — trace one example through the implementation, naming when values change and who sets each condition. Leave out experiment history unless essential.
+- “문제”, “병목” — show observation, competing hypotheses and the next discriminating test.
+- “효과”, “검증” — compare matched conditions and baselines, result, counterevidence and a qualified verdict. Flag missing measurements.
+
+Label key statements by source in the reader's language (코드 확인, 실험 관측, 가설, 계획). Cite the relevant file or result identifier unobtrusively. A plan never proves implementation. On an overview show how the existing method would process the same input alongside the proposed change if known.
+
+Default overview and topic shortcuts:
 - No topic (default): full 4-act storyboard for `focus[0]` (or, when `focus` is empty, the active open branch(es) from `milestones` + `roots[0].children` and the current conversation).
 - `method`: expand STEP 1–3 in depth; compress STEP 4 into a single status strip.
 - `status`: keep STEP 1 as brief pipeline context and expand STEP 4 diagnosis/bottlenecks (focus on root causes and `현재 → 확인/해결` contrasts without duplicating `research-where`'s milestone stepper).
@@ -71,9 +91,9 @@ Write for **one clear baseline reader**, regardless of research domain:
   - *"엔트로피 임계 기반 조건부 라우팅"* → **"작은 모델이 헷갈리는 입력만 큰 모델로 다시 보낸다 (무엇을: 확신 점수가 기준 아래인 입력만 큰 모델에 재입력 · 언제: 추론할 때마다 · 누가 정함: 기준값은 사람이 미리 설정)"**
   - *"우선순위 가중 재정렬"* → **"긴급 표시가 붙은 요청만 대기열 맨 앞으로 옮긴다 (무엇을: 긴급 태그 항목을 선두로 재배치 · 언제: 새 요청이 들어올 때마다 · 누가 정함: 긴급 기준은 운영 정책으로 미리 지정)"**
 
-## Rule 4 — Fixed 4-Act Storyboard Structure (Cognitive Order Fixed)
+## Rule 4 — Default overview
 
-Always arrange the storyboard in these 4 acts in order (adapt section titles naturally to the project/topic; shrink any act with limited evidence per Rule 2 rather than inventing content):
+For an overview arrange the storyboard in these 4 acts in order (adapt section titles naturally to the project/topic; shrink any act with limited evidence per Rule 2 rather than inventing content):
 
 1. **STEP 1 — 기존 도구·모델·단계에서 무엇을 뽑아오나? (입력 → 출력 흐름)**
    - Draw a left-to-right flow diagram: **원시 입력 → 기존 도구·모델·단계 → 중간 산출물 → 최종 단계 (`기존 방식/모듈` + `우리 핵심 아이디어` → `최종 출력`)**.
@@ -134,4 +154,4 @@ Keep every color's meaning 100% consistent across all boxes, badges, arrows, and
 - **After `html_render`:** do **not** repeat or summarize the storyboard contents in chat prose. Leave only 1–2 short lines checking whether anything needs deeper explanation or suggesting the next step.
 
 ### Outside T3 Code (no `html_render` and no file export requested)
-- Output a concise 4-act Markdown storyboard obeying Rules 1–4 verbatim (plain action language, zero equations, single running example, honest `미측정`/`미해결` when unverified) plus a simple `flowchart LR` Mermaid diagram for STEP 1.
+- For an overview output a concise 4-act Markdown storyboard obeying Rules 1–4 verbatim (plain action language, zero equations, single running example, honest `미측정`/`미해결` when unverified) plus a simple `flowchart LR` Mermaid diagram for STEP 1.

@@ -1,18 +1,12 @@
-연구 모드가 켜졌습니다 (질문 {question}). 그래프 `{graph}` — 직접 Edit 금지, 반드시 CLI로만 읽고 씁니다 (`CLI={rgraph}`):
-- 읽기: {rgraph} scope <질문 id> · `CLI brief` · `CLI find [검색어] [--kind K] [--status S] [--offset N]` · `CLI outline` · `CLI show <id>…` · `CLI where` · `CLI rules`
-- 쓰기(`&&` 연결, 일괄 `CLI apply --schema`):
-       `CLI add <question|claim|work|decision> <id> --title "짧은 제목" --text "…" --under <질문> [--supported-by <work[#oN]>] [옵션]`
-       `CLI outcome <work-id> "…" [--supports <claim>] [--weakens <claim>] [--shows "<{shows_dirs}>|경로|설명"] [--ref <경로>] [--detail "세부"] [--done]`
-       `CLI outcome <work-id> --amend <번호|oN> ["…"] [--supports <claim>] [--unlink <claim>] [--expect-hash <hash>]`
-       `CLI position <question-id> "…"` (유지 확인: `--hold`, 문장 수정: `--amend <번호> "…"`) · `CLI set <id> [--status S] [--supported-by <work[#oN]>] [--why "…"] [--by user] [--on <id>] [--uses <id>] [--rm-uses <id>] [--ref <경로>] [--rm-ref <경로>] [--append-detail "…"]`
-       (`--ref`·`--shows` 경로는 프로젝트 루트 기준; `set` 목록 필드는 추가, ref 삭제는 `--rm-ref`; 유효 상태 — {statuses})
-
-기록할 5대 시점 (요청 없어도 기록; 준비·코드 읽기·디버깅 제외):
-1. 작업 시작: `add work` (`--status running --need "…" --expect "…" --uses <이 작업을 하게 만든 앞 작업·주장·결정 id>`, 새 방향일 때만 `--uses` 생략, Gate 단위 분리; outcome 후 `expect` 불변; 실행 직전 `CLI find <핵심어>`로 다른 가지의 비슷한 시도 대조)
-2. 결과 관측: `outcome` 한 줄 (`--supports`/`--weakens`, 필요 시 `--shows`/`--done`; 실패도 약화하는 주장에 연결, 없으면 3번처럼 새로 만듦)
-3. 믿음 변화: `add claim` (`--supported-by`/`--weakened-by <work[#oN]>`) / `set <claim> --status …` (의미 변경 시 `--replaces "<옛 id>:<이유>"`)
-4. 결정·계획 변경: `add decision` (`--by user --why "…"` 또는 `--status pending`, `--on <id>`)
-5. 대화 마무리·정리: 움직인 말단 질문에 `position` 추가 또는 유지 시 `position <q> --hold` (상위 질문은 방향·단계가 바뀔 때만 갱신)
-
-읽기 범위: 지금 가지(`scope`)와 거기에 연결된 기록만. 다른 가지의 결과는 연결돼 있거나 사용자가 물을 때만 읽고, 기본 출력은 이미 제한돼 있으니 `head`/`tail`로 자르지 말고 생략분은 안내된 명령으로 봅니다.
-문장 규칙: `title` 2~6단어(≤30자), `text`·`position`·`outcome` 핵심 결론을 첫 문장에(≤90자 권장, 160자 상한, 수치 1~3개; 플래그·표는 `detail`/`ref`). 주 대화만 기록, 검증 `CLI check`, 끄기 `CLI off`.
+연구 모드가 켜졌습니다 (질문 {question}). 그래프 `{graph}` 직접 Edit 금지. `CLI={rgraph}`
+{rgraph} scope <질문 id> · `CLI show <id>` · `CLI find <검색어>` · `CLI rules`(전체 규칙) · `CLI check` · `CLI off`
+그래프는 AI의 기억입니다. 복원·정리·검증은 스스로 하고 연구 결정만 사용자에게 묻습니다. 요약이 없거나 잘렸으면 판단 전에 현재 가지의 scope와 필요한 show로 사용자 결정·반증·판정 기준을 확인합니다. 과거 기각 사유를 존중하되 새 근거로 재검토할 수 있습니다.
+주 대화만 CLI로 기록합니다. 명령은 &&로 연결하고 일괄 작업은 `CLI apply --schema` 참고. 옛 기록 정리는 가지별 위임 후 파일과 다섯 줄 요약만 받아 expect_hash 확인, `CLI apply --maintenance --dry-run <file>` 후 --maintenance로 적용합니다.
+`CLI add <question|claim|work|decision> <id> --title "짧은 제목" --text "결론" --under <질문>` · `CLI set <id> --status S` · 세부는 --detail, 경로는 프로젝트 루트 기준.
+기록할 5대 시점 (준비·디버깅 제외)
+1. 시작 전 find로 유사 시도를 대조하고 add work --status running --need "이유" --expect "판정 기준" --uses <선행 id>. 새 방향만 uses 생략. 결과 후 expect 불변.
+2. 실패도 `CLI outcome <work-id> "…" [--supports <claim>] [--weakens <claim>] [--done]`으로 기록합니다.
+3. 주장 변화는 add claim --supported-by 또는 --weakened-by <work#oN>. 상태는 근거에 맞추고 교체는 --replaces "id:이유".
+4. 결정은 add decision --why "대상·조건·이유" --on <id>. 사용자 승인만 --by user, 미결은 --status pending.
+5. 결과를 낸 턴에 답하기 전 연결을 확인하고 `CLI position <q> "입장" --covers work#o1@hash` (유지는 문장 대신 --hold). 읽은 결과만 지정하고 상위 질문은 방향·단계가 바뀔 때 갱신합니다.
+워크트리 이동·삭제 전 CLI workspace status 확인. 미반영 요청은 권한 있는 주 에이전트가 검토 후 workspace flush로 반영하고 검증합니다.

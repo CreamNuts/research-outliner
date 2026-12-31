@@ -141,7 +141,7 @@ class ScopeTest(ProjectCase):
     def test_scope_refuses_a_record_with_no_question(self):
         r = run("--graph", FIXTURES / "broken.jsonl", "scope", "no-under")
         self.assertEqual((r.returncode, r.stdout), (1, ""))
-        self.assertIn("scope는 Question을 받습니다", r.stderr)
+        self.assertIn("그래프 구조 오류", r.stderr)
 
     def test_scope_shows_refuted_refs_open_subtree_and_protects_decisions(self):
         self.rgraph("add", "claim", "sat-is-enough", "--title", "위성 단독 충분",

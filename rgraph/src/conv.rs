@@ -92,7 +92,11 @@ pub struct Key(String);
 
 impl Key {
     pub fn thread(id: &str) -> Option<Key> {
-        THREAD_ID.is_match(id).then(|| Key(format!("t3:{id}")))
+        if THREAD_ID.is_match(id) && Key(format!("t3:{id}")).file_name().len() <= 220 {
+            return Some(Key(format!("t3:{id}")));
+        }
+        (id.starts_with("thread:") && id.len() <= 4096 && id.bytes().all(|b| b.is_ascii_alphanumeric() || b"_.:-%".contains(&b)))
+            .then(|| Key(format!("t3:digest-{}", base::sha1_hex(id.as_bytes()))))
     }
 
     pub fn native(n: &Native) -> Key {
@@ -155,7 +159,7 @@ impl Key {
     pub fn parse(text: &str) -> Option<Key> {
         let key = Key(text.to_string());
         let valid = match text.split_once(':') {
-            Some(("t3", id)) => THREAD_ID.is_match(id),
+            Some(("t3", id)) => return Key::thread(id),
             Some((agent, id)) => Agent::parse(agent).is_some() && valid_native(id),
             None => key.legacy().is_some(),
         };
@@ -190,7 +194,7 @@ impl Caller {
 
 /// The T3 thread this process runs in, when it runs under T3 Code.
 pub fn thread_from_env() -> Option<String> {
-    std::env::var("T3CODE_THREAD_ID").ok().filter(|t| THREAD_ID.is_match(t))
+    std::env::var("T3CODE_THREAD_ID").ok().filter(|t| Key::thread(t).is_some())
 }
 
 #[cfg(test)]

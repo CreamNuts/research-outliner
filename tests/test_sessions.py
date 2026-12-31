@@ -11,7 +11,7 @@ A = "aaaaaaaa-0000-4000-8000-000000000001"
 # The session-log event union: kind -> the fields it carries besides `t` and `e`.
 EVENTS = {"on": {"question", "graph", "agent", "native"}, "joined": {"agent", "native"},
           "off": set(), "ended": set(), "read": {"ids"}, "write": {"ids", "hash"},
-          "seen": {"input", "hash"}, "nudge": {"rules"}}
+          "seen": {"input", "hash", "native", "agent"}, "nudge": {"rules"}}
 
 
 class LogFormatTest(ProjectCase):

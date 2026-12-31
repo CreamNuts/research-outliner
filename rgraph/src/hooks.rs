@@ -16,6 +16,8 @@ use std::collections::HashSet;
 use std::path::{Path, PathBuf};
 
 const PROMPT_LINES: usize = 6;
+const UPKEEP_LINES: usize = 3;
+const UPKEEP_BUDGET: usize = 1200;
 const CHANGES_BUDGET: usize = 2400;
 const PULSE_BASE_TURNS: usize = 5;
 const PULSE_BASE_HOURS: f64 = 6.0;
@@ -77,6 +79,12 @@ fn parse_hook(name: &str, agent: Option<Agent>, stdin: &str) -> Result<Hook> {
     let workspaces = o.get("workspacePaths").and_then(Value::as_array).into_iter().flatten().filter_map(Value::as_str);
     let mut roots: Vec<PathBuf> = text("cwd").into_iter().chain(workspaces.map(str::to_string)).map(PathBuf::from).collect();
     roots.dedup();
+    if roots.len()>1 && text("cwd").is_some(){
+        if roots[0].ancestors().any(|p|p.join(".git").exists()) || !crate::graph::find_under(&roots[0]).is_empty(){
+            roots.truncate(1);
+        } else { roots.remove(0); }
+    }
+    if let Some(p)=roots.first(){crate::workspace::client(&base::realpath(p));}
     if roots.is_empty() {
         roots.push(base::cwd());
     }
@@ -127,6 +135,7 @@ fn mode(a: &Active, rgraph: &str) -> Result<String> {
 }
 
 fn mode_with_budget(a: &Active, g: &Graph, rgraph: &str, budget: usize) -> String {
+    if let Some(guard) = crate::text::integrity_guard(g) { return guard; }
     let (qs, _) = touched(g, &a.session);
     let others = where_cmd::active_other_sessions(g, Some(&a.session.key), &qs);
     mode_context(g, rgraph, &a.session.key.short(), &qs, &others, budget)
@@ -140,6 +149,23 @@ fn start(h: &Hook, source: Source, rgraph: &str) -> Result<Option<String>> {
     let Some(a) = active(h, source == Source::Resume)? else { return Ok(None) };
     if !a.newcomer && source == Source::New {
         return Ok(None);
+    }
+    // A prompt from this same native session on this exact snapshot is the only
+    // fast path. Unknown history, agent changes and compact always restore fully.
+    if source == Source::Resume && !a.newcomer {
+        let g = load(&a.graph)?;
+        if let Some(guard) = crate::text::integrity_guard(&g) { return Ok(Some(guard)); }
+        let last = a.session.events.iter().rev().find(|e| {
+            !matches!(e.e.as_str(), "nudge" | "ended" | "read")
+                && !(e.e == "joined" && e.native == h.caller.native)
+        });
+        if last.is_some_and(|e| e.e=="seen" && e.native.is_some() && e.native == h.caller.native && e.hash.as_ref()==Some(&g.fingerprint) && base::minutes_since(Some(&e.t)) < 30.0) {
+            if let Some(id) = where_cmd::session_focus(&g,&a.session).active.first() {
+                let brief = format!("연구 모드 유지 · `{id}` · 그래프 변경 없음. 맥락이 부족하면 `{rgraph} rules`, `{rgraph} scope {id}`\n{}",crate::text::continuity(&g,id).join("\n"));
+                if brief.len() <= 1500 { return Ok(Some(brief)); }
+            }
+        }
+        return Ok(Some(mode_with_budget(&a,&g,rgraph,HOOK_BUDGET)));
     }
     mode(&a, rgraph).map(Some)
 }
@@ -269,14 +295,6 @@ fn maybe_pulse(a: &Active, g: &Graph, agent: Agent, rgraph: &str, max_budget: us
 
     // Concise status summary from touched branches (status content only — never a trigger).
     let mut running_no_out: Vec<String> = Vec::new();
-    let mut stale_open = 0usize;
-    for qid in &focus.touched {
-        if let Some(q) = g.get(qid).filter(|r| r.kind == "Question" && r.status == "open") {
-            if q.positions.is_empty() || g.effective_stale_date(q).is_some() {
-                stale_open += 1;
-            }
-        }
-    }
     for wid in a.session.ids("write") {
         if g.get(&wid).is_some_and(|r| r.kind == "Work" && r.status == "running" && r.outcomes.is_empty()) {
             running_no_out.push(wid);
@@ -288,9 +306,6 @@ fn maybe_pulse(a: &Active, g: &Graph, agent: Agent, rgraph: &str, max_budget: us
         let extra = running_no_out.len().saturating_sub(shown.len());
         let tail = if extra > 0 { format!(" 외 {extra}건") } else { String::new() };
         status_bits.push(format!("진행 중 작업(결과 없음) {}건 ({}{tail})", running_no_out.len(), shown.join(", ")));
-    }
-    if stale_open > 0 {
-        status_bits.push(format!("입장 갱신 필요 {stale_open}건"));
     }
     let status_line = if status_bits.is_empty() {
         String::new()
@@ -347,15 +362,50 @@ fn maybe_pulse(a: &Active, g: &Graph, agent: Agent, rgraph: &str, max_budget: us
     Some((msg, true, false, false))
 }
 
+/// Results this conversation recorded that no position has taken in. Told on turns 1, 2, 4, 8, …
+/// after the last write, so an ignored notice does not pile up in the conversation.
+fn upkeep(a: &Active, g: &Graph, rgraph: &str) -> Option<String> {
+    if !(a.session.write_gap().seen_since_write + 1).is_power_of_two() {
+        return None;
+    }
+    let written: IndexSet<String> = a.session.ids("write").into_iter().collect();
+    let results: HashSet<&str> = a.session.events.iter().filter(|e| !e.maintenance).flat_map(|e| &e.outcomes).map(String::as_str).collect();
+    let homes: IndexSet<&str> =
+        written.iter().filter(|id| g.get(id).is_some_and(|r| r.kind == "Work")).filter_map(|id| g.home(id)).collect();
+    let due: Vec<String> = homes
+        .into_iter()
+        .filter_map(|qid| g.get(qid).filter(|q| q.status == "open"))
+        .filter_map(|q| {
+            let mut own = g.unreviewed_direct_outcomes(q);
+            own.retain(|(w, i, o)| results.contains(format!("{}@{}", o.qualified_ref(&w.id, *i), graph::outcome_hash(o)).as_str()));
+            let notice = where_cmd::unreviewed_notice(q, &own)?;
+            let unlinked = own.iter().filter(|(_, _, o)| o.bears.is_empty()).count();
+            Some(if unlinked > 0 { format!("{notice} (주장에 연결 안 된 결과 {unlinked}개)") } else { notice })
+        })
+        .collect();
+    if due.is_empty() {
+        return None;
+    }
+    let render = |shown: usize| {
+        let mut lines = vec![format!("이 대화가 기록한 결과를 입장에 반영하세요 (사용자에게 묻지 않음, `CLI={rgraph}`):")];
+        lines.extend(due.iter().take(shown).map(|d| format!("- {}", d.replace("`rgraph ", "`CLI "))));
+        if due.len() > shown {
+            lines.push(format!("- … 질문 {}개 더 (처리하면 이어서 알립니다)", due.len() - shown));
+        }
+        lines.join("\n")
+    };
+    (1..=due.len().min(UPKEEP_LINES)).rev().map(render).find(|t| size(t) <= UPKEEP_BUDGET).or_else(|| {
+        let msg = format!("미검토 결과가 있는 질문 {}개 — rgraph where --json --compact 후 scope로 결과를 확인하고 검토한 항목만 --covers로 반영하세요.", due.len());
+        Some(msg)
+    })
+}
+
 fn prompt(h: &Hook, input: Option<&str>, invocation_num: Option<u64>, rgraph: &str) -> Result<Option<String>> {
     let Some(a) = active(h, false)? else { return Ok(None) };
     let mut hash = None;
     if h.agent == Agent::Antigravity {
         let digest = base::sha1_hex(input.unwrap_or("").as_bytes())[..12].to_string();
-        if a.session.seen_input() == Some(digest.as_str()) {
-            if a.newcomer {
-                return mode(&a, rgraph).map(Some);
-            }
+        if !a.newcomer && a.session.seen_input() == Some(digest.as_str()) {
             // In autonomous research loops (background task/subagent completions), Antigravity wakes up
             // repeatedly with the same `lastUserInput`. Allow re-evaluation when >= 20 min elapsed
             // or a fresh turn (`invocationNum == 1`) arrives >= 1 min after the previous `seen`.
@@ -369,33 +419,35 @@ fn prompt(h: &Hook, input: Option<&str>, invocation_num: Option<u64>, rgraph: &s
         hash = Some(digest);
     }
 
-    let cur_hash = graph::file_fingerprint(&a.graph);
     let g = load(&a.graph)?;
-    let lines = changes(&a, &g, cur_hash.as_deref());
+    let cur_hash = Some(g.fingerprint.as_str());
+    if let Some(guard) = crate::text::integrity_guard(&g) { return Ok(Some(guard)); }
+    let lines = changes(&a, &g, cur_hash);
     let changes_block = (!lines.is_empty()).then(|| format!("지난 턴 이후 이 대화의 범위에서 바뀐 기록:\n{}", lines.join("\n")));
-    let changes_bytes = changes_block.as_deref().map_or(0, size);
+    let upkeep_block = if a.newcomer { None } else { upkeep(&a, &g, rgraph) };
+    let pending = crate::workspace::pending_notice(&a.graph).filter(|_|a.newcomer || a.session.last_seen_t().is_none());
+    let blocks: Vec<String> = [pending, changes_block, upkeep_block].into_iter().flatten().collect();
+    let reserved: usize = blocks.iter().map(|b| size(b) + 2).sum();
 
     let mut parts = Vec::new();
     let mut nudge_flags: Option<(bool, bool, bool)> = None;
     if a.newcomer {
-        let mode_budget = HOOK_BUDGET.saturating_sub(changes_bytes + if changes_bytes > 0 { 2 } else { 0 });
-        parts.push(mode_with_budget(&a, &g, rgraph, mode_budget));
+        parts.push(mode_with_budget(&a, &g, rgraph, HOOK_BUDGET.saturating_sub(reserved)));
     } else {
-        let pulse_budget = HOOK_BUDGET.saturating_sub(changes_bytes + if changes_bytes > 0 { 2 } else { 0 });
-        if let Some((pulse_msg, is_gap, is_rules, is_syntax)) = maybe_pulse(&a, &g, h.agent, rgraph, pulse_budget) {
-            if size(&pulse_msg) + changes_bytes + if changes_bytes > 0 { 2 } else { 0 } <= HOOK_BUDGET {
+        if let Some((pulse_msg, is_gap, is_rules, is_syntax)) = maybe_pulse(&a, &g, h.agent, rgraph, HOOK_BUDGET.saturating_sub(reserved)) {
+            if size(&pulse_msg) + reserved <= HOOK_BUDGET {
                 parts.push(pulse_msg);
                 nudge_flags = Some((is_gap, is_rules, is_syntax));
             }
         }
     }
-    if let Some(cb) = changes_block {
+    for block in blocks {
         let cur = parts.iter().map(|p| size(p)).sum::<usize>() + parts.len().saturating_sub(1) * 2;
-        if cur + size(&cb) + if parts.is_empty() { 0 } else { 2 } <= HOOK_BUDGET {
-            parts.push(cb);
+        if cur + size(&block) + if parts.is_empty() { 0 } else { 2 } <= HOOK_BUDGET {
+            parts.push(block);
         }
     }
-    sessions::append(&a.graph, &a.session.key, New::Seen { input: hash.as_deref(), hash: cur_hash.as_deref() })?;
+    let _ = sessions::append(&a.graph, &a.session.key, New::Seen { owner: h.caller.native.as_ref(), input: hash.as_deref(), hash: cur_hash });
     if let Some((is_gap, is_rules, is_syntax)) = nudge_flags {
         let _ = sessions::append(&a.graph, &a.session.key, New::Nudge { gap: is_gap, rules: is_rules, syntax: is_syntax });
     }
@@ -418,7 +470,7 @@ fn end(h: &Hook) -> Result<Option<String>> {
     let Some(found) = sessions::find(&h.caller) else { return Ok(None) };
     let s = sessions::load_session(&found.graph, &found.key);
     if s.on() && h.caller.native.is_some() && s.current() == h.caller.native {
-        sessions::append(&found.graph, &found.key, New::Ended)?;
+        let _ = sessions::append(&found.graph, &found.key, New::Ended);
     }
     Ok(None)
 }

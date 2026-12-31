@@ -271,11 +271,19 @@ fn warnings_opts(g: &Graph, ids: Option<&[String]>, check_title: bool, check_tex
             } else if let Some(reason) = g.effective_stale(r) {
                 let newer = reason.date();
                 let cur = r.position().map_or("", |p| if reason.is_direct() { p.at.as_str() } else { p.effective_at() });
+                let refs = g.review_refs(r);
                 out.push(w(match reason {
                     StaleReason::Amended(_) => {
-                        format!("확인한 결과({newer})가 그 뒤 수정됨 — 입장이 그대로면 `rgraph position {} --hold`", r.id)
+                        format!("확인한 결과({newer})가 그 뒤 수정됨 — 입장이 그대로면 `rgraph position {} --hold --covers {refs}`", r.id)
                     }
-                    _ => format!("하위 최신 결과({newer})가 현재 입장({cur})보다 새로워 position 갱신 필요"),
+                    StaleReason::Direct(_) if newer <= cur => format!(
+                        "입장({cur}) 뒤에 기록한 결과({newer})를 반영하지 않음 — 입장이 그대로면 `rgraph position {} --hold --covers {refs}`",
+                        r.id
+                    ),
+                    _ => format!(
+                        "하위 최신 결과({newer})가 현재 입장({cur})보다 새로워 position 갱신 필요 (그대로면 `rgraph position {} --hold --covers {refs}`)",
+                        r.id
+                    ),
                 }));
             }
         }
