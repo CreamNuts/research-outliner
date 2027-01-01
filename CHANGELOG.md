@@ -4,6 +4,20 @@ All notable changes to the `research` plugin and `rgraph` CLI are documented in 
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.2] - 2026-12-31
+
+### Added
+
+- Decision writes accept `--because`, `--reason` and `--rationale` as aliases for `--why`.
+  Unknown options suggest a close match from the current command when unambiguous.
+- Graph writes print a `[saved]` receipt. Restored sessions explain how to verify writes
+  without masking a failure behind a successful check.
+
+### Fixed
+
+- `check --ids` now fails for missing or empty IDs and checks every supplied list.
+- Missing decision reasons now identify the required CLI option and JSON field.
+
 ## [0.1.1] - 2026-12-29
 
 ### Fixed

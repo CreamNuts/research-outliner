@@ -591,6 +591,14 @@ pub fn defer_single(a: &crate::Args, err: Error) -> Error {
     let Ok(path) = crate::resolve_graph(a.graph.as_deref(), &caller) else {
         return err;
     };
+    // A denied lock can precede cmd_set's kind check. Recheck before queuing canonical --why.
+    if a.reason_alias && a.cmd == "set" {
+        let Ok(g) = read(Path::new(&path)) else { return err };
+        let id = crate::clean_id(a.one("id").unwrap_or(""));
+        if !g.resolve(&id).is_some_and(|k| g.records[k].kind == "Decision") {
+            return err;
+        }
+    }
     let mut op = json!({"op":a.cmd});
     for (k, v) in &a.positionals {
         if let Some(s) = v.first() {

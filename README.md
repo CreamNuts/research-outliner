@@ -21,7 +21,7 @@ track of the question you are answering, what you tried, what changed your mind,
 decisions you made. After context compaction or a handoff, it can use those records to pick
 up the same line of work.
 
-**[What changed in 0.1.1](CHANGELOG.md#011---2026-12-29)** · Existing `research-graph/v3`
+**[What changed in 0.1.2](CHANGELOG.md#012---2026-12-31)** · Existing `research-graph/v3`
 files work without migration. Shared memory across Git worktrees is opt-in.
 
 ## How it works
@@ -144,8 +144,21 @@ The agent handles these checks. The commands below are also useful for troublesh
 | `rgraph position <question> "…" [--covers work#o1@hash]` / `--hold` / `--amend N\|latest "…"` | Update stance, confirm existing stance covers new outcomes, or fix a position's wording in place (`#N [hash]` from `show --full`) |
 | `rgraph set <id> [--status S] [--append-detail "…"] [--rm-ref P]` | Overwrite text fields, append to list fields, remove one exact `ref` (blocks post-outcome `expect` mutation; never changes status by itself) |
 | `rgraph apply [--schema] [--maintenance] [--dry-run] [file]` | Atomic multi-op batch transaction (single lock, `request_id` idempotency, `expect_hash` guard) |
-| `rgraph check [--all] [--ids a,b]` | Validate schema (cycles, malformed fields, exit 1) and grouped advisories |
+| `rgraph check [--all] [--ids a,b]` | Validate records and show grouped advisories. Missing requested IDs fail the check. |
 | `rgraph survey` / `splice` / `switch` / `setup [--apply]` / `mcp` | Import helpers (lock-verified draft switch), agent setup, optional stdio MCP server |
+
+For a made decision, supply one reason with `--why` (`--because`, `--reason` and
+`--rationale` are CLI aliases on Decision adds and edits). JSON uses `why`.
+Chain verification with `&&` so a failed write stops the command.
+
+```sh
+rgraph add decision keep-rule --under root-q --title "Comparison rule" --text "Keep the rule" --why "Conditions match" && rgraph check --ids keep-rule
+```
+
+A successful graph write prints `[saved]` with the affected ID and a count of any additional
+records. A dry run, a duplicate request or a queued write produces no new save receipt.
+A check validates the current records. For edits, inspect the changed fields with `show`
+if the write result is unclear.
 
 </details>
 

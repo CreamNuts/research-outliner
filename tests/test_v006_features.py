@@ -235,12 +235,14 @@ class V006FeaturesTest(ProjectCase):
         }
         r_dry = self.rgraph("apply", "--dry-run", stdin=json.dumps(good_payload), session=SID)
         self.assertEqual(r_dry.returncode, 0, r_dry.stderr)
+        self.assertNotIn("[saved]", r_dry.stdout)
         self.assertIn("dry-run 통과", r_dry.stdout)
         self.assertEqual(Path(self.graph).read_text(encoding="utf-8"), before)
 
         # 4. Real apply commits all 4 ops atomically
         r_ok = self.rgraph("apply", stdin=json.dumps(good_payload), session=SID)
         self.assertEqual(r_ok.returncode, 0, r_ok.stderr)
+        self.assertIn("[saved]", r_ok.stdout)
         self.assertIn("추가함: Claim `batch-c`", r_ok.stdout)
         self.assertIn("outcome 추가함: `fetch-more-stations` [done]", r_ok.stdout)
         self.assertIn("position 유지 확인함: `data-q`", r_ok.stdout)
@@ -250,6 +252,7 @@ class V006FeaturesTest(ProjectCase):
         # 5. Re-running with same `request_id` is idempotent (0 mutations)
         r_dup = self.rgraph("apply", stdin=json.dumps(good_payload), session=SID)
         self.assertEqual(r_dup.returncode, 0, r_dup.stderr)
+        self.assertNotIn("[saved]", r_dup.stdout)
         self.assertIn("중복 실행 생략", r_dup.stdout)
         self.assertEqual(Path(self.graph).read_text(encoding="utf-8"), after)
 

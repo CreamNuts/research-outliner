@@ -15,6 +15,10 @@ branches' results are left out on purpose, so they do not narrow your thinking b
 
 !`rgraph on 2>&1`
 
+When verifying a graph write, chain it with `&& rgraph check --ids <id>`. Confirm the write's
+own exit status and `[saved]` line. If output was cut off, inspect the record before retrying.
+A queued request awaits a flush. A duplicate batch has already been handled.
+
 In a linked checkout, check `rgraph workspace status` before initializing any graph.
 Use the existing shared graph when registered. Only run `workspace share` under an approved
 storage policy, from the source checkout with other writers paused. When a graph is missing,

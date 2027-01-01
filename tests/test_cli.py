@@ -3,10 +3,11 @@
 import json
 import os
 import re
+import subprocess
 import unittest
 from pathlib import Path
 
-from util import ROOT, ProjectCase, command_name, key, short
+from util import RGRAPH, ROOT, ProjectCase, command_name, key, short
 
 SID = "cccccccc-0000-4000-8000-000000000003"
 
@@ -680,6 +681,53 @@ class CheckCommandTest(ProjectCase):
     def test_clean_ids_exit_zero(self):
         r = self.rgraph("check", "--ids", "q")
         self.assertEqual((r.returncode, r.stdout.strip()), (0, "위반 없음"))
+
+
+class WriteFeedbackTest(ProjectCase):
+    decision = ("add", "decision", "keep-rule", "--under", "data-q", "--title", "비교 기준",
+                "--text", "기준을 유지한다", "--status", "made")
+
+    def test_reason_aliases_and_receipts(self):
+        for i, opt in enumerate(("--because", "--reason", "--rationale")):
+            args = self.decision if i == 0 else ("set", "keep-rule")
+            result = self.rgraph(*args, f"{opt}=조건 {i}")
+            self.assertEqual(result.returncode, 0, result.stderr)
+            self.assertIn("[saved] keep-rule", result.stdout)
+            record = next(r for r in map(json.loads, Path(self.graph).read_text().splitlines())
+                          if r.get("id") == "keep-rule")
+            self.assertEqual(record["why"], f"조건 {i}")
+            self.assertNotIn(opt[2:], record)
+
+    def test_rejected_write_and_missing_id(self):
+        before = Path(self.graph).read_bytes()
+        for flags in [(), ("--why", "a", "--because", "b"), ("--whyy", "a")]:
+            result = self.rgraph(*self.decision, *flags)
+            self.assertNotEqual(result.returncode, 0)
+            self.assertIn("--why", result.stderr)
+            self.assertNotIn("[saved]", result.stdout)
+        for ids in ["data-q,keep-rule", "", ","]:
+            check = self.rgraph("check", "--ids", ids)
+            self.assertNotEqual(check.returncode, 0)
+            self.assertNotIn("위반 없음", check.stdout)
+        self.assertEqual(Path(self.graph).read_bytes(), before)
+
+    def test_write_then_check(self):
+        for extra in [(), ("--because", "조건 일치")]:
+            result = subprocess.run(
+                ["sh", "-c", '"$@" && "$1" check --ids keep-rule', "sh", str(RGRAPH), *self.decision, *extra],
+                cwd=self.project, env=self.env, capture_output=True, text=True, timeout=30,
+            )
+            self.assertEqual(result.returncode == 0, bool(extra), result.stderr)
+            self.assertEqual("[saved] keep-rule" in result.stdout, bool(extra))
+            self.assertEqual("위반 없음" in result.stdout, bool(extra))
+
+    def test_option_hints_are_scoped(self):
+        for cmd, typo, expected in [("find", "--limt", "--limit"), ("apply", "--dryrun", "--dry-run"),
+                                    ("check", "--id", "--ids"), ("where", "--jsno", "--json")]:
+            result = self.rgraph(cmd, typo)
+            self.assertEqual(result.returncode, 2)
+            self.assertIn(expected, result.stderr.split("error:")[-1])
+        self.assertNotEqual(self.rgraph("set", "data-q", "--reason", "why").returncode, 0)
 
 
 if __name__ == "__main__":

@@ -219,7 +219,7 @@ fn record(g: &Graph, r: &Record) -> Vec<Violation> {
         out.push(v("done인데 outcome 없음".to_string()));
     }
     if r.kind == "Decision" && r.status == "made" && r.why.as_deref().unwrap_or("").is_empty() {
-        out.push(v("made인데 why 없음".to_string()));
+        out.push(v("made인데 why 없음 (CLI: --why 사유, JSON: why)".to_string()));
     }
     out
 }

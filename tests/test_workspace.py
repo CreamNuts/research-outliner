@@ -127,6 +127,9 @@ class Workspace(agents.AgentCase):
             for record in ("try-gbm", "model-q"):
                 result = self.rgraph("set", record, "--title", "queued "+record, thread=agents.T)
                 self.assertIn("대기 중", result.stderr)
+                self.assertNotIn("[saved]", result.stdout)
+            invalid = self.rgraph("set", "model-q", "--reason", "invalid", thread=agents.T)
+            self.assertNotEqual(invalid.returncode, 0)
             self.assertEqual(json.loads(self.cli("workspace", "status"))["pending"], 2)
         finally:
             lock.chmod(0o600)

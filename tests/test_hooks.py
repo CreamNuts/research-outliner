@@ -39,6 +39,8 @@ class SessionStartTest(HookCase):
         self.turn_on(A, "data-q")
         text = self.context(self.hook("session-start", self.payload(A, "SessionStart", source="compact")))
         self.assertIn("연구 모드가 켜졌습니다 (질문 `data-q`)", text)
+        for token in ("[saved]", "&& CLI check --ids", "--why"):
+            self.assertIn(token, text)
         self.assertIn("질문 지도", text)
         self.assertIn("## 질문 `data-q`", text)
         self.assertLessEqual(len(text), 10000)

@@ -1,7 +1,7 @@
 연구 모드가 켜졌습니다 (질문 {question}). 이 대화는 연구 그래프 {graph}를 읽고 씁니다.
 파일을 직접 Edit하지 말고 반드시 아래 CLI로만 읽고 씁니다 (`CLI={rgraph}`):
 - 읽기: {rgraph} scope <질문 id> · `CLI brief` (프로젝트 전체 현황) · `CLI find [검색어] [--kind K] [--status S] [--under Q] [--ref P] [--offset N]` · `CLI outline` · `CLI show <id>…` · `CLI where`
-- 쓰기 (여러 명령 연결 시 반드시 `&&` 사용, 원자적 일괄 쓰기는 `CLI apply --schema`):
+- 쓰기 ([saved] 확인, 검증은 반드시 `&& CLI check --ids <id>`로 연결, 원자적 일괄 쓰기는 `CLI apply --schema`):
        {rgraph} add <question|claim|work|decision> <id> --title "짧은 제목" --text "…" --under <질문> [옵션]
          (Claim 근거 연결: `--supported-by <work[#oN]>` / `--weakened-by <work[#oN]>`, `--status` 생략 시 단일 방향 근거면 supported/weakened 자동 설정, 반복 가능)
        `CLI outcome <work-id> "…" [--supports <claim>] [--weakens <claim>] [--shows "<{shows_dirs}>|경로|설명"] [--ref <경로>] [--detail "세부 수치"] [--done]`
