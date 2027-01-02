@@ -126,7 +126,7 @@ const SPECS: [Spec; 23] = [
     spec("add", &[("kind", Nargs::One), ("id", Nargs::One)], &[], RECORD_OPTS,
          "usage: rgraph add [-h] [--graph GRAPH] kind id [--title TITLE] --text TEXT [--under Q] [--why TEXT] ...\n",
          "  kind           question|claim|work|decision\n  id             소문자 kebab-case id\n",
-         "  --title TITLE  짧은 제목 (2~6단어, 30자 이하 권장, 40자 초과 시 경고)\n  --text TEXT    한 문장 (90자 이하 권장, 최대 160자)\n  --under Q      속한 Question id\n  --supported-by W Claim 전용: 지지 근거 Work id (`w` 또는 `w#oN`, --status 생략 시 supported 자동 설정)\n  --weakened-by W  Claim 전용: 약화 근거 Work id (`w` 또는 `w#oN`, --status 생략 시 weakened 자동 설정)\n  --why TEXT     Decision made 사유 (별칭 --because, --reason, --rationale)\n  --need/--expect/--by/--on/--replaces/--uses/--ref/--was/--body/--detail\n"),
+         "  --title TITLE  짧은 제목 (2~6단어, 30자 이하 권장, 40자 초과 시 경고)\n  --text TEXT    한 문장 (90자 이하 권장, 최대 160자)\n  --under Q      속한 Question id\n  --supported-by W Claim 전용: 지지 근거 Work id (`w` 또는 `w#oN`, --status 생략 시 supported 자동 설정)\n  --weakened-by W  Claim 전용: 약화 근거 Work id (`w` 또는 `w#oN`, --status 생략 시 weakened 자동 설정)\n  --why TEXT     Decision made 사유 (별칭 --because, --reason, --rationale)\n  --uses ID      이어받는 앞 기록 id (반복·쉼표 가능)\n  --need/--expect/--by/--on/--replaces/--ref/--was/--body/--detail\n"),
     spec("outcome", &[("work", Nargs::One), ("text", Nargs::Optional)], &["--done", "--no-keep-detail"],
          &["--at", "--supports", "--weakens", "--unlink", "--shows", "--ref", "--detail", "--amend", "--expect-hash"],
          "usage: rgraph outcome [-h] [--graph GRAPH] [--amend N|oN] [--expect-hash H] [--done] [--supports C] [--weakens C] [--unlink C] [--shows S] [--detail TEXT] work [text]\n",
@@ -412,6 +412,11 @@ fn parse_args(argv: &[String]) -> Args {
             " (힌트: ref 제거는 `--rm-ref <경로>`입니다)"
         } else if spec.name == "add" && flags.iter().any(|f| *f == "--rm-ref") {
             " (힌트: `--rm-ref`는 기존 기록용입니다: `rgraph set <id> --rm-ref <경로>`)"
+        } else if matches!(spec.name, "add" | "set")
+            && (flags.iter().any(|f| matches!(*f, "--continues" | "--follows" | "--from"))
+                || (!a.option_all("--uses").is_empty() && unknown.iter().all(|u| graph::valid_id(u))))
+        {
+            " (힌트: 이어받는 앞 기록은 `--uses <id>`로 지정합니다 — 여러 개는 `--uses a,b` 또는 `--uses`를 반복)"
         } else if spec.name == "add" && unknown.iter().all(|u| !u.starts_with('-')) {
             " (힌트: `add`의 제목과 본문은 위치 인자가 아니라 `--title \"…\" --text \"…\"` 옵션으로 넘깁니다)"
         } else {
@@ -1279,6 +1284,7 @@ fn cmd_outcome(a: &Args) -> Result<i32> {
     if g.records[&id].kind != "Work" {
         return Err(Error::cli(format!("`{id}`는 Work가 아닙니다 ({})", g.records[&id].kind)));
     }
+    let contrary_before = apply::contrary_counts(&g);
 
     if let Some(amend_spec) = amend_raw {
         let len = g.records[&id].outcomes.len();
@@ -1380,6 +1386,9 @@ fn cmd_outcome(a: &Args) -> Result<i32> {
         for w in warns {
             say(&format!("권고: {w}"));
         }
+        for h in apply::new_contrary_hints(&contrary_before, &g, &HashSet::new()) {
+            say(&h);
+        }
         let reopened = apply::reopened_review_hint(&g, &id, idx).filter(|_| text_changed);
         if let Some(hint) = reopened.or_else(|| apply::parent_review_hint(&g, &id).filter(|_| a.flag("--done"))) {
             say(&hint);
@@ -1436,6 +1445,9 @@ fn cmd_outcome(a: &Args) -> Result<i32> {
     }
     for w in warns {
         say(&format!("권고: {w}"));
+    }
+    for h in apply::new_contrary_hints(&contrary_before, &g, &HashSet::new()) {
+        say(&h);
     }
     if let Some(hint) = apply::unlinked_outcome_hint(&g, &id, count - 1) {
         say(&hint);
@@ -1613,6 +1625,7 @@ fn cmd_set(a: &Args) -> Result<i32> {
         return Err(Error::cli("사유 별칭은 Decision 전용입니다. Work 목적은 --need로 지정하세요"));
     }
     let old_status = g.records[&id].status.clone();
+    let contrary_before = apply::contrary_counts(&g);
     let removed_refs: Vec<String> = a.option_all("--rm-ref").iter().map(|v| base::strip(v).to_string()).collect();
     apply::remove_uses(&mut g, &id, &apply::parse_nonempty_id_list(a.option_all("--rm-uses"), "--rm-uses")?, "--rm-uses")?;
     let overwrote_detail = {
@@ -1663,6 +1676,10 @@ fn cmd_set(a: &Args) -> Result<i32> {
         say(&format!("권고: {w}"));
     }
     print_claim_bears_hint(&id, &warns);
+    let status_set = a.option("--status").map(|_| id.clone()).into_iter().collect();
+    for h in apply::new_contrary_hints(&contrary_before, &g, &status_set) {
+        say(&h);
+    }
     if status != old_status {
         if let Some(hint) = apply::missing_expect_hint(&g, [&id]) {
             say(&hint);
@@ -1750,11 +1767,17 @@ fn cmd_check(a: &Args) -> Result<i32> {
     }
     let problems = check::check(&g, ids.as_deref());
     let warns = if ids.is_none() || a.flag("--all") { check::warnings(&g, ids.as_deref()) } else { Vec::new() };
-    acting(&graph, &caller)?;
+    let written = acting(&graph, &caller)?.filter(|_| ids.is_none()).map_or_else(Vec::new, |x| x.session.written_this_turn());
+    let affected = check::affected_by(&g, &written);
+    let (current, earlier): (Vec<_>, Vec<_>) =
+        warns.into_iter().partition(|w| w.id.as_ref().is_some_and(|id| affected.contains(id)));
     for p in &problems {
         say(&p.to_string());
     }
-    for line in check::render_warnings(&g, &warns, a.flag("--all")) {
+    if !affected.is_empty() && !earlier.is_empty() {
+        say("이전 기록의 권고:");
+    }
+    for line in check::render_warnings(&g, &earlier, a.flag("--all")) {
         say(&line);
     }
     if ids.is_none() {
@@ -1762,6 +1785,12 @@ fn cmd_check(a: &Args) -> Result<i32> {
         if untitled > 0 {
             say(&format!("참고: title 없는 기록 {untitled}개 (rgraph set <id> --title \"…\"로 추가 가능)"));
         }
+    }
+    if !affected.is_empty() {
+        say(if current.is_empty() { "이번 요청에서 쓴 기록: 권고 없음" } else { "이번 요청에서 쓴 기록의 권고:" });
+    }
+    for line in check::render_warnings(&g, &current, a.flag("--all")) {
+        say(&line);
     }
     say(&if problems.is_empty() { "위반 없음".to_string() } else { format!("위반 {}건", problems.len()) });
     Ok(i32::from(!problems.is_empty()))

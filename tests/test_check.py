@@ -287,5 +287,102 @@ class CheckTest(ProjectCase):
         self.assertNotIn("같은 결과로 낡음", r_dir.stdout)
 
 
+SID = "abababab-0000-4000-8000-000000000001"
+CONTRARY = "`stations-beat-satellite` supported인데 새 반박 근거가 붙음"
+
+
+class ContraryEvidenceTest(ProjectCase):
+    def write(self, *args, stdin=""):
+        r = self.rgraph(*args, stdin=stdin)
+        self.assertEqual(r.returncode, 0, r.stderr)
+        return r.stdout
+
+    def weaken(self, text="A later season favoured the satellite."):
+        return self.write("outcome", "fetch-more-stations", text, "--weakens", "stations-beat-satellite")
+
+    def test_every_new_contrary_link_is_reported_by_the_write_that_adds_it(self):
+        out = self.weaken()
+        self.assertEqual(out.count(CONTRARY), 1)
+        self.assertIn("지지 1 · 약화 1", out)
+        self.assertIn("지지 1 · 약화 2", self.weaken("Another season agreed with the satellite."))
+
+        self.write("outcome", "fetch-more-stations", "Coastal check.")
+        self.assertIn(CONTRARY, self.write("outcome", "fetch-more-stations", "--amend", "o3",
+                                           "--weakens", "stations-beat-satellite"))
+        self.write("outcome", "fetch-more-stations", "Inland check.")
+        self.assertIn(CONTRARY, self.write("set", "stations-beat-satellite", "--weakened-by", "fetch-more-stations#o4"))
+
+    def test_writes_that_add_no_contrary_link_stay_quiet(self):
+        self.weaken()
+        for args in (("outcome", "fetch-more-stations", "Stations won again.", "--supports", "stations-beat-satellite"),
+                     ("outcome", "fetch-more-stations", "--amend", "o1", "--weakens", "stations-beat-satellite"),
+                     ("outcome", "fetch-more-stations", "--amend", "o1", "Reworded contrary result."),
+                     ("set", "stations-beat-satellite", "--title", "Stations win")):
+            self.assertNotIn("새 반박 근거", self.write(*args), args)
+        self.assertNotIn("새 반박 근거", self.write("check", "--all"))
+
+    def test_a_judged_claim_is_not_reported(self):
+        command = re.search(r"`rgraph (set stations-beat-satellite --status \w+)`", self.weaken()).group(1)
+        self.write(*command.split())
+        self.assertNotIn("새 반박 근거", self.weaken("A third season agreed."))
+        self.assertNotIn("새 반박 근거", self.write("set", "stations-beat-satellite", "--status", "supported",
+                                               "--weakened-by", "compare-sources"))
+
+    def test_apply_reports_the_state_after_the_whole_batch(self):
+        outcome = {"op": "outcome", "work": "fetch-more-stations", "text": "The satellite won.",
+                   "weakens": ["stations-beat-satellite"]}
+        judge = {"op": "set", "id": "stations-beat-satellite", "status": "weakened"}
+        self.assertNotIn("새 반박 근거", self.write("apply", "--dry-run", stdin=json.dumps({"ops": [outcome, judge]})))
+        self.assertEqual(self.write("apply", stdin=json.dumps({"ops": [outcome]})).count(CONTRARY), 1)
+        link = {"op": "set", "id": "stations-beat-satellite", "weakened_by": ["compare-sources"]}
+        self.assertIn(CONTRARY, self.write("apply", stdin=json.dumps({"ops": [link]})))
+
+
+class CheckThisTurnTest(ProjectCase):
+    EARLIER, CURRENT = "이전 기록의 권고:", "이번 요청에서 쓴 기록의 권고:"
+
+    def setUp(self):
+        super().setUp()
+        for i in range(6):
+            self.rgraph("add", "claim", f"old-claim-{i}", "--title", f"Old {i}", "--text", "Old.", "--under", "data-q",
+                        "--status", "supported")
+
+    def check(self, *args, **who):
+        r = self.rgraph("check", *args, **(who or {"session": SID}))
+        self.assertEqual(r.returncode, 0, r.stdout)
+        return r.stdout
+
+    def test_advisories_on_this_turns_writes_come_last_and_unfolded(self):
+        k = self.turn_on(SID, "data-q")
+        self.rgraph("add", "claim", "new-claim", "--title", "New", "--text", "New.", "--under", "data-q",
+                    "--status", "supported", session=SID)
+        out = self.check()
+        earlier, current = out.split(self.CURRENT)
+        self.assertIn(self.EARLIER, earlier)
+        self.assertIn("supported인데 supports bears가 없음 6건", earlier)
+        self.assertNotIn("new-claim", earlier)
+        self.assertIn("`new-claim` supported인데 supports bears가 없음", current)
+        self.assertNotIn("old-claim", current)
+        self.assertEqual(out.splitlines()[-1], "위반 없음")
+
+        self.log_append(k, "seen", input="x")
+        self.assertEqual(self.check(), self.check(session=None))
+
+    def test_an_outcome_brings_its_claim_and_questions_along(self):
+        self.turn_on(SID, "data-q")
+        self.rgraph("add", "claim", "open-claim", "--title", "Open", "--text", "Open.", "--under", "data-q")
+        self.rgraph("outcome", "fetch-more-stations", "Forty stations.", "--supports", "open-claim", session=SID)
+        current = self.check().split(self.CURRENT)[1]
+        self.assertIn("`open-claim` open인데 supports 근거 있음", current)
+        self.assertIn("`data-q`", current)
+
+    def test_a_clean_write_says_so(self):
+        self.turn_on(SID, "model-q")
+        self.rgraph("set", "try-gbm", "--title", "Baseline", session=SID)
+        out = self.check()
+        self.assertIn(self.EARLIER, out)
+        self.assertIn("이번 요청에서 쓴 기록: 권고 없음\n위반 없음", out)
+
+
 if __name__ == "__main__":
     unittest.main()

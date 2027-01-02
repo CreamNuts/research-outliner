@@ -541,6 +541,29 @@ class WriteCommandsTest(ProjectCase):
         self.assertIn("made인데 why 없음", r.stderr)
         self.assertEqual(Path(self.graph).read_text(encoding="utf-8"), before)
 
+    def test_refused_done_work_names_commands_that_work(self):
+        add = ("add", "work", "late-run", "--title", "Late", "--text", "Late.", "--under", "data-q", "--status")
+        refused = self.rgraph(*add, "done").stderr
+        self.assertIn("`--status running`", refused)
+        command = re.search(r'`rgraph (outcome late-run) "[^"]+" (--done)`', refused)
+        self.assertEqual(self.rgraph(*add, "running").returncode, 0)
+        r = self.rgraph(*command.group(1).split(), "It finished.", command.group(2))
+        self.assertEqual(r.returncode, 0, r.stderr)
+        self.assertIn("`late-run` [done]", r.stdout)
+
+    def test_linking_an_earlier_record_points_to_uses(self):
+        add = ("add", "work", "next-run", "--title", "Next", "--text", "Next.", "--under", "data-q")
+        for wrong in (("--continues", "compare-sources"), ("--follows", "compare-sources"), ("--from", "compare-sources"),
+                      ("--uses", "compare-sources", "try-gbm")):
+            r = self.rgraph(*add, *wrong)
+            self.assertEqual(r.returncode, 2)
+            self.assertIn("`--uses a,b`", r.stderr, wrong)
+            self.assertNotIn("위치 인자가 아니라", r.stderr, wrong)
+        self.assertIn("위치 인자가 아니라", self.rgraph("add", "work", "next-run", "A bare title").stderr)
+        self.assertEqual(self.rgraph(*add, "--uses", "compare-sources,try-gbm").returncode, 0)
+        rec = next(json.loads(x) for x in Path(self.graph).read_text().splitlines() if '"next-run"' in x)
+        self.assertEqual(rec["uses"], ["compare-sources", "try-gbm"])
+
     def test_version_and_readonly_rules_do_not_consume_takeover(self):
         v1 = self.rgraph("--version")
         v2 = self.rgraph("-V")

@@ -13,7 +13,7 @@ use crate::splice;
 use crate::text;
 use indexmap::{IndexMap, IndexSet};
 use serde_json::{json, Map, Value};
-use std::collections::HashSet;
+use std::collections::{HashMap, HashSet};
 use std::fs::{self, OpenOptions};
 use std::io::Write;
 use std::path::Path;
@@ -580,6 +580,32 @@ pub fn missing_expect_hint<'a>(g: &Graph, started: impl IntoIterator<Item = &'a 
         "판정 기준 없음: `{}` — 통과·기각을 가를 기준이 있으면 결과를 보기 전에 남기세요 (단순 측정이면 그대로 두세요): `rgraph set {target} --expect \"…\"`",
         lacking.join("`, `")
     ))
+}
+
+pub fn contrary_counts(g: &Graph) -> HashMap<String, usize> {
+    let bears = g.records.values().filter(|r| r.kind == "Work").flat_map(|r| &r.outcomes).flat_map(|o| &o.bears);
+    let mut out = HashMap::new();
+    for claim in bears.filter(|b| b.dir == "weakens").filter_map(|b| g.resolve(&b.claim)) {
+        *out.entry(claim.to_string()).or_default() += 1;
+    }
+    out
+}
+
+pub fn new_contrary_hints(before: &HashMap<String, usize>, g: &Graph, status_set: &HashSet<String>) -> Vec<String> {
+    let now = contrary_counts(g);
+    g.records
+        .values()
+        .filter(|c| c.kind == "Claim" && c.status == "supported")
+        .filter(|c| !status_set.contains(&c.id) && !g.replaced_by.contains_key(&c.id))
+        .filter(|c| now.get(&c.id) > before.get(&c.id))
+        .map(|c| {
+            let (sup, wk) = g.supports_weakens(&c.id);
+            format!(
+                "권고: `{0}` supported인데 새 반박 근거가 붙음 (지지 {sup} · 약화 {wk}) — 근거를 비교해 주장이 약해졌으면 `rgraph set {0} --status weakened` (또는 `refuted`), 아니면 그대로 두세요",
+                c.id
+            )
+        })
+        .collect()
 }
 
 const RECENT_WORKS_OFFERED: usize = 5;
@@ -1347,6 +1373,8 @@ pub fn execute_with_origin(graph_path:&str,payload:&Value,dry_run:bool,in_conv:O
     let mut extra_warn_ids: IndexSet<String> = IndexSet::new();
     let mut compact_qs: IndexSet<String> = IndexSet::new();
     let mut amend_warns: Vec<String> = Vec::new();
+    let contrary_before = contrary_counts(&g);
+    let mut status_set: HashSet<String> = HashSet::new();
 
     for (idx, item) in ops.iter().enumerate() {
         let ctx = format!("ops[{idx}]");
@@ -1408,6 +1436,9 @@ pub fn execute_with_origin(graph_path:&str,payload:&Value,dry_run:bool,in_conv:O
                 push_refs(&mut r.refs, &get_str_list(o, "ref", &ctx, false)?, graph_path);
                 r.replaces = get_replaces(o, &ctx)?;
                 let explicit_status = get_str(o, "status", &ctx)?.is_some();
+                if explicit_status {
+                    status_set.insert(id.clone());
+                }
 
                 if r.kind == "Work" {
                     new_works.push(id.clone());
@@ -1744,6 +1775,7 @@ pub fn execute_with_origin(graph_path:&str,payload:&Value,dry_run:bool,in_conv:O
                         if v == "running" && rec.status != v {
                             started_works.insert(id.clone());
                         }
+                        status_set.insert(id.clone());
                         rec.status = v;
                     }
                     if let Some(v) = at {
@@ -1938,6 +1970,7 @@ pub fn execute_with_origin(graph_path:&str,payload:&Value,dry_run:bool,in_conv:O
             warnings_out.push(format!("권고: {w}"));
         }
     }
+    warnings_out.extend(new_contrary_hints(&contrary_before, &g, &status_set));
 
     let mut hints: Vec<String> = Vec::new();
     if !dry_run {

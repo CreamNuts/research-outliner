@@ -216,7 +216,10 @@ fn record(g: &Graph, r: &Record) -> Vec<Violation> {
         }
     }
     if r.kind == "Work" && r.status == "done" && r.outcomes.is_empty() {
-        out.push(v("done인데 outcome 없음".to_string()));
+        out.push(v(format!(
+            "done인데 outcome 없음 (`--status running`으로 둔 뒤 `rgraph outcome {} \"결과 문장\" --done`, JSON: outcome 연산에 `\"done\": true`)",
+            r.id
+        )));
     }
     if r.kind == "Decision" && r.status == "made" && r.why.as_deref().unwrap_or("").is_empty() {
         out.push(v("made인데 why 없음 (CLI: --why 사유, JSON: why)".to_string()));
@@ -330,6 +333,20 @@ fn warnings_opts(g: &Graph, ids: Option<&[String]>, check_title: bool, check_tex
         }
     }
     out.sort();
+    out
+}
+
+pub fn affected_by(g: &Graph, written: &[String]) -> HashSet<String> {
+    let mut out = HashSet::new();
+    for r in written.iter().filter_map(|id| g.get(id)) {
+        out.insert(r.id.clone());
+        if r.outcomes.is_empty() {
+            continue;
+        }
+        let claims = r.outcomes.iter().flat_map(|o| &o.bears).filter_map(|b| g.resolve(&b.claim));
+        out.extend(claims.map(str::to_string));
+        out.extend(g.home(&r.id).into_iter().flat_map(|q| g.ancestors(q)).map(|q| q.id.clone()));
+    }
     out
 }
 

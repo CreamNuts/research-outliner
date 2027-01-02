@@ -4,6 +4,25 @@ All notable changes to the `research` plugin and `rgraph` CLI are documented in 
 
 The format follows [Keep a Changelog](https://keepachangelog.com/en/1.1.0/), and this project adheres to [Semantic Versioning](https://semver.org/spec/v2.0.0.html).
 
+## [0.1.3] - 2027-01-02
+
+### Added
+
+- A write that links new contrary evidence to a `supported` claim now says so once, with the
+  evidence counts and the command that changes the status. This covers `outcome`, `set` and
+  `apply`. Writes that set the claim's status themselves stay quiet.
+
+### Changed
+
+- While research mode is on, `check` lists advisories on records written since the latest prompt
+  last, just above the verdict. Older advisories come first and can no longer fold newer ones away.
+
+### Fixed
+
+- `--continues`, `--follows`, `--from` and space-separated `--uses` values now point to the
+  correct `--uses` form. `add --help` describes the option.
+- Refusing a `done` work without an outcome now names the steps that record one.
+
 ## [0.1.2] - 2026-12-31
 
 ### Added

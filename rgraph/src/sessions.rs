@@ -143,6 +143,10 @@ pub struct Event {
 }
 
 impl Event {
+    fn starts_turn(&self) -> bool {
+        self.e == "seen" || self.e == "on"
+    }
+
     fn parse(line: &str) -> Option<Event> {
         let v: Value = serde_json::from_str(line).ok()?;
         let o = v.as_object()?;
@@ -457,7 +461,12 @@ impl Session {
     }
 
     pub fn since(&self) -> Option<&str> {
-        self.events.iter().rev().find(|e| e.e == "seen" || e.e == "on").map(|e| e.t.as_str())
+        self.events.iter().rev().find(|e| e.starts_turn()).map(|e| e.t.as_str())
+    }
+
+    pub fn written_this_turn(&self) -> Vec<String> {
+        let turn = self.events.iter().rev().take_while(|e| !e.starts_turn());
+        turn.filter(|e| e.e == "write").flat_map(|e| e.ids.iter().cloned()).collect()
     }
 
     pub fn hook_unconfirmed(&self) -> bool {
